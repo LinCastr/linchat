@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 
 use crate::ui::fluido::{button, scrollable};
+use iced::widget::image::Handle;
 use iced::widget::{
     Space, checkbox, column, container, image, mouse_area, pick_list, row, space, stack, svg, text,
 };
@@ -212,58 +213,31 @@ fn so_o_item(base: &Escolha, item: &Item) -> Escolha {
 /// primeiro quadro enquanto a miniatura não chega).
 fn img_item<'a>(item: &Item, anda: bool, fit: ContentFit) -> Option<Element<'a, Msg>> {
     let q = if anda {
-        cosmeticos::quadro(&item.arquivo, true).or_else(|| {
-            item.previa
-                .as_deref()
-                .and_then(cosmeticos::miniatura)
-                .map(cosmeticos::Quadro::from)
-        })
+        cosmeticos::quadro(&item.arquivo, true)
+            .or_else(|| item.previa.as_deref().and_then(cosmeticos::miniatura))
     } else {
         item.previa
             .as_deref()
             .and_then(cosmeticos::miniatura)
-            .map(cosmeticos::Quadro::from)
             .or_else(|| cosmeticos::quadro(&item.arquivo, false))
     }?;
     Some(img_q(q, Length::Fill, Length::Fill, fit))
 }
 
-/// Um quadro de animação; na transição, o próximo entra por cima aos poucos
-/// (os arquivos são de 12 fps: assim a animação não parece travar).
-pub fn img_q<'a>(q: cosmeticos::Quadro, w: Length, h: Length, fit: ContentFit) -> Element<'a, Msg> {
-    match q.proximo {
-        None => image(q.atual).width(w).height(h).content_fit(fit).into(),
-        Some((prox, f)) => stack![
-            image(q.atual)
-                .width(w)
-                .height(h)
-                .content_fit(fit)
-                .opacity(1.0 - f),
-            image(prox).width(w).height(h).content_fit(fit).opacity(f),
-        ]
-        .into(),
-    }
+/// Um quadro de animação.
+pub fn img_q<'a>(q: Handle, w: Length, h: Length, fit: ContentFit) -> Element<'a, Msg> {
+    image(q).width(w).height(h).content_fit(fit).into()
 }
 
-/// Nameplate image. It has no transparent parts, so the crossfade keeps the
-/// total opacity constant (fading one out and the other in made it blink).
-fn img_placa<'a>(q: cosmeticos::Quadro, op: f32, raio: iced::border::Radius) -> Element<'a, Msg> {
-    let img = |h, op| {
-        image(h)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .content_fit(ContentFit::Cover)
-            .border_radius(raio)
-            .opacity(op)
-    };
-    match q.proximo {
-        None => img(q.atual, op).into(),
-        Some((prox, f)) => stack![
-            img(q.atual, op * (1.0 - f) / (1.0 - op * f).max(0.001)),
-            img(prox, op * f)
-        ]
-        .into(),
-    }
+/// Nameplate image.
+fn img_placa<'a>(q: Handle, op: f32, raio: iced::border::Radius) -> Element<'a, Msg> {
+    image(q)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .content_fit(ContentFit::Cover)
+        .border_radius(raio)
+        .opacity(op)
+        .into()
 }
 
 /// Linha de membro com a placa ao fundo (como na lista de membros).
@@ -332,7 +306,7 @@ pub fn linha_com_placa<'a>(
 /// A moldura por cima de um cartão: faixa no alto, na largura do cartão
 /// ("topo"), ou esticada em volta dele inteiro ("inteira").
 pub fn camada_moldura<'a>(m: &cosmeticos::Ref) -> Option<Element<'a, Msg>> {
-    let h = cosmeticos::quadro(&m.arquivo, false)?.atual;
+    let h = cosmeticos::quadro(&m.arquivo, false)?;
     let (w, alt) = cosmeticos::tamanho(&m.arquivo)?;
     let inteira = cosmeticos::item(&m.id).and_then(|i| i.ancora).as_deref() == Some("inteira");
     Some(crate::ui::transborda::moldura_sobre(
@@ -446,7 +420,6 @@ pub fn mini_cartao<'a>(
             cosmeticos::item(&ef.id)
                 .and_then(|i| i.previa)
                 .and_then(|p| cosmeticos::miniatura(&p))
-                .map(cosmeticos::Quadro::from)
                 .or_else(|| cosmeticos::quadro(&ef.arquivo, false))
         };
         if let Some(q) = q {

@@ -2766,6 +2766,7 @@ impl Ator {
         static AMOSTRA: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let loga_stats = AMOSTRA.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 10 == 2;
 
+        let mic = self.mic_aberto();
         for (id, par) in &mut self.pares {
             let estado_pc = par.pc.connection_state();
             if estado_pc == PeerConnectionState::Failed
@@ -2813,13 +2814,26 @@ impl Ator {
                                 o.outbound.quality_limitation_reason
                             ))
                         }
+                        libwebrtc::stats::RtcStats::OutboundRtp(o) if o.stream.kind == "audio" => {
+                            partes.push(format!("out audio pkts={}", o.sent.packets_sent))
+                        }
+                        // The energy adds up from the start: it says whether
+                        // anything but silence ever went out.
+                        libwebrtc::stats::RtcStats::MediaSource(m) if m.source.kind == "audio" => {
+                            partes.push(format!(
+                                "fonte nivel={:.3} energia={:.3}",
+                                m.audio.audio_level, m.audio.total_audio_energy
+                            ))
+                        }
                         _ => {}
                     }
                 }
                 let tela: Vec<bool> = par.trilhas_tela.iter().map(|t| t.enabled()).collect();
                 log::info!(
-                    "[stats] [{id}] {} | trilhas_tela ligadas={tela:?}",
-                    partes.join(" | ")
+                    "[stats] [{id}] {} | mic aberto={mic} | volume da voz={:?} saída={} | trilhas_tela ligadas={tela:?}",
+                    partes.join(" | "),
+                    self.pessoas.get(id).map(|p| p.volume),
+                    self.volume_saida,
                 );
             }
 

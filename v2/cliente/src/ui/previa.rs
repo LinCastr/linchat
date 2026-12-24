@@ -408,7 +408,14 @@ pub fn previa<'a>(d: DadosPrevia<'a>) -> Element<'a, Msg> {
             .spacing(4),
         );
     }
-    corpo = corpo.extend(d.perfil.and_then(|p| colecao(&p.listas)));
+    // The full profile opens on the games.
+    corpo = corpo.extend(d.perfil.and_then(|p| colecao(&p.listas)).map(|jogos| {
+        button(jogos)
+            .padding(0)
+            .style(tema::item_de_lista)
+            .on_press(ver_perfil())
+            .into()
+    }));
     if let Some((conversa, nome)) = d.chamada {
         corpo = corpo.push(bloco(
             column![

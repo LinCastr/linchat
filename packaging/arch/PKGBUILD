@@ -1,6 +1,6 @@
 # Maintainer: LinCastr <https://github.com/LinCastr>
 pkgname=linchat
-pkgver=1.0.1
+pkgver=1.0.2
 pkgrel=1
 pkgdesc="Fast, low-latency native VoIP and screen sharing client for Linux"
 arch=('x86_64')

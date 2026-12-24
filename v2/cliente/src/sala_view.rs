@@ -552,6 +552,7 @@ impl SalaAberta {
                 } else {
                     conexao.is_some_and(|p| p.surdo)
                 },
+                calado: !sou_eu && conexao.is_some_and(|p| p.volume <= 0.0),
                 chamando,
                 com_camera: !chamando
                     && self.videos.iter().any(|v| {

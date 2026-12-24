@@ -316,19 +316,31 @@ async fn reconecta_transmitindo() {
 
 /// One side of a call, for two processes on networks that a script cuts or
 /// changes in between: `LADO=A` speaks, `LADO=B` (muted) says when it hears A.
-/// `SEM_RNNOISE=1` records straight from the device.
+/// `SEM_RNNOISE=1` records straight from the device. `OS_DOIS=1`: both speak and
+/// both say what they hear (each needs a microphone of its own). `PARADO`: seconds with the conversation
+/// open before entering the call. `ENTRADAS`: leaves and enters again this many
+/// times.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore]
 async fn um_lado() {
     let fala = env("LADO") == "A";
     let segundos: u64 = env("SEGUNDOS").parse().unwrap();
     let mut p = Pessoa::abre(if fala { "A" } else { "B" }, env("SERVIDOR")).await;
+    let numero = |k| std::env::var(k).map_or(0, |v| v.parse::<u64>().unwrap());
     assert!(p.entra(15).await, "não entrou");
+    p.espera(numero("PARADO"), |_| None::<()>).await;
     p.liga().await;
+    for _ in 0..numero("ENTRADAS") {
+        p.espera(8, |_| None::<()>).await;
+        p.ui.send(Comando::SairDaChamada).unwrap();
+        p.espera(2, |_| None::<()>).await;
+        p.liga().await;
+    }
     if std::env::var("SEM_RNNOISE").is_ok() {
         p.ui.send(Comando::DefineSupressaoRuido(false)).unwrap();
     }
-    if !fala {
+    let os_dois = std::env::var("OS_DOIS").is_ok();
+    if !fala && !os_dois {
         p.ui.send(Comando::Mudo(true)).unwrap();
     }
     let inicio = Instant::now();
@@ -336,7 +348,7 @@ async fn um_lado() {
     p.espera(segundos, |e| {
         let t = inicio.elapsed().as_secs_f32();
         match e {
-            Evento::Falando { id, falando } if !fala && *id != eu => {
+            Evento::Falando { id, falando } if (os_dois || !fala) && *id != eu => {
                 println!(
                     "{nome} {t:.1}s: {}",
                     if *falando { "ouve" } else { "não ouve" }

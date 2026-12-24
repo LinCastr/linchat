@@ -30,6 +30,8 @@ pub struct PessoaNoPalco<'a> {
     pub falando: bool,
     pub mudo: bool,
     pub surdo: bool,
+    /// I turned this person down to 0: the ring still lights, but I hear nothing.
+    pub calado: bool,
     /// Está tocando: ainda não entrou.
     pub chamando: bool,
     /// Camera on: the camera rectangle takes the place of the avatar tile.
@@ -149,7 +151,9 @@ fn clicavel<'a>(p: &PessoaNoPalco<'a>, conteudo: Element<'a, Msg>) -> Element<'a
 }
 
 fn icone_mudo(p: &PessoaNoPalco<'_>) -> svg::Handle {
-    if p.surdo {
+    if p.calado {
+        icones::volume_mudo()
+    } else if p.surdo {
         icones::fone_off()
     } else {
         icones::mic_off()
@@ -220,7 +224,7 @@ fn avatar_solto<'a>(p: &PessoaNoPalco<'a>, pulso: bool) -> Element<'a, Msg> {
     };
     if p.chamando {
         camadas.push(canto(botao_parar_de_chamar(p), Alignment::Start));
-    } else if p.mudo || p.surdo {
+    } else if p.mudo || p.surdo || p.calado {
         let selo = container(ui::efeitos::ico(icone_mudo(p), 16.0, Color::WHITE))
             .padding(5)
             .style(|_| container::Style {
@@ -247,9 +251,17 @@ fn avatar_solto<'a>(p: &PessoaNoPalco<'a>, pulso: bool) -> Element<'a, Msg> {
             &id,
             tooltip(
                 clicavel(p, foto),
-                container(text(p.nome.to_string()).size(13).font(negrito()))
-                    .padding([6, 10])
-                    .style(tema::dica),
+                container(
+                    text(if p.calado {
+                        format!("{} (silenciado para você)", p.nome)
+                    } else {
+                        p.nome.to_string()
+                    })
+                    .size(13)
+                    .font(negrito()),
+                )
+                .padding([6, 10])
+                .style(tema::dica),
                 tooltip::Position::Top,
             )
             .gap(6),
@@ -426,7 +438,7 @@ fn bloco_de_pessoa<'a>(p: &PessoaNoPalco<'a>, tam: Size, pulso: bool) -> Element
         .align_y(Alignment::End);
     if p.chamando {
         rodape = rodape.push(botao_parar_de_chamar(p));
-    } else if p.mudo || p.surdo {
+    } else if p.mudo || p.surdo || p.calado {
         rodape = rodape.push(
             container(ui::efeitos::ico(icone_mudo(p), 14.0, Color::WHITE))
                 .padding(5)

@@ -3010,7 +3010,7 @@ dependencies = [
 
 [[package]]
 name = "linchat"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3043,7 +3043,7 @@ dependencies = [
 
 [[package]]
 name = "linchat-audio"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "clap",

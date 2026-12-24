@@ -243,41 +243,28 @@ impl Animacao {
             .min(self.quadros.len() - 1)
     }
 
-    /// O quadro do instante `ms` e, na metade final de um quadro longo
-    /// (>= 60 ms: as decorações e efeitos são de 12 fps), o próximo entrando
-    /// aos poucos por cima. `em_laco` falso: o último quadro não emenda no primeiro.
-    fn quadro_em(&self, ms: u64, em_laco: bool) -> Quadro {
-        let i = self.indice_em(ms);
-        let inicio = if i == 0 { 0 } else { self.fins[i - 1] };
-        let dur = self.fins[i].saturating_sub(inicio).max(1);
-        let pos = ms.saturating_sub(inicio) as f32 / dur as f32;
-        let ultimo = i + 1 >= self.quadros.len();
-        let proximo = (dur >= 60 && pos > 0.5 && (em_laco || !ultimo)).then(|| {
-            let j = (i + 1) % self.quadros.len();
-            (self.quadros[j].clone(), ((pos - 0.5) / 0.5).clamp(0.0, 1.0))
-        });
-        Quadro {
-            atual: self.quadros[i].clone(),
-            proximo,
-        }
+    fn quadro_em(&self, ms: u64) -> Handle {
+        self.quadros[self.indice_em(ms)].clone()
     }
 }
 
-/// O que desenhar de uma animação: o quadro atual e, na transição, o próximo
-/// com a opacidade dele (0..1).
-#[derive(Clone)]
-pub struct Quadro {
-    pub atual: Handle,
-    pub proximo: Option<(Handle, f32)>,
-}
-
-impl From<Handle> for Quadro {
-    fn from(atual: Handle) -> Self {
-        Self {
-            atual,
-            proximo: None,
+/// Half `a`, half `b`, for the frame between two of them. Drawing one over the
+/// other with partial opacity lets the background through what is solid in both,
+/// and the decoration blinked at every frame.
+fn meio(a: &image::RgbaImage, b: &image::RgbaImage) -> image::RgbaImage {
+    let mut m = a.clone();
+    for (p, q) in m.pixels_mut().zip(b.pixels()) {
+        let (x, y) = (u32::from(p[3]), u32::from(q[3]));
+        let soma = x + y;
+        for c in 0..3 {
+            // Weighed by the alpha: a transparent pixel has no color of its own.
+            p[c] = (u32::from(p[c]) * x + u32::from(q[c]) * y)
+                .checked_div(soma)
+                .unwrap_or(0) as u8;
         }
+        p[3] = soma.div_ceil(2) as u8;
     }
+    m
 }
 
 /// Resultado de uma decodificação, entregue ao app pela `Msg`.
@@ -365,18 +352,18 @@ pub fn tamanho(url: &str) -> Option<(u32, u32)> {
 
 /// Quadro de um cosmético. `animar` falso devolve o primeiro quadro (e não
 /// gasta memória com a animação). Sem a animação ainda, também o parado.
-pub fn quadro(url: &str, animar: bool) -> Option<Quadro> {
+pub fn quadro(url: &str, animar: bool) -> Option<Handle> {
     quadro_com_inicio(url, animar, 0)
 }
 
 /// Como [`quadro`], mas a animação começa do primeiro quadro em `desde`
 /// (o instante em que o mouse entrou); `None` devolve o quadro parado.
-pub fn quadro_desde(url: &str, desde: Option<std::time::Instant>) -> Option<Quadro> {
+pub fn quadro_desde(url: &str, desde: Option<std::time::Instant>) -> Option<Handle> {
     let inicio = desde.map(|d| agora_ms().saturating_sub(d.elapsed().as_millis() as u64));
     quadro_com_inicio(url, inicio.is_some(), inicio.unwrap_or(0))
 }
 
-fn quadro_com_inicio(url: &str, animar: bool, inicio: u64) -> Option<Quadro> {
+fn quadro_com_inicio(url: &str, animar: bool, inicio: u64) -> Option<Handle> {
     let animar = animar && !crate::desempenho::reduz_animacoes();
     let mut m = IMGS.lock().ok()?;
     if animar {
@@ -384,7 +371,7 @@ fn quadro_com_inicio(url: &str, animar: bool, inicio: u64) -> Option<Quadro> {
         if let Some((a, uso)) = m.animadas.get_mut(url) {
             *uso = agora;
             ULTIMO_USO.store(agora, Ordering::Relaxed);
-            return Some(a.quadro_em(agora.saturating_sub(inicio) % a.total(), true));
+            return Some(a.quadro_em(agora.saturating_sub(inicio) % a.total()));
         }
         if !m.em_curso.contains(url) && !m.falhas.contains(url) {
             m.quer_animado.insert(url.to_string());
@@ -392,13 +379,13 @@ fn quadro_com_inicio(url: &str, animar: bool, inicio: u64) -> Option<Quadro> {
     } else if !m.parados.contains_key(url) && !m.em_curso.contains(url) && !m.falhas.contains(url) {
         m.quer_parado.insert(url.to_string());
     }
-    m.parados.get(url).cloned().map(Quadro::from)
+    m.parados.get(url).cloned()
 }
 
 /// Efeito de perfil: toca uma vez a partir da primeira vez que é desenhado e
 /// some no fim. Toca de novo só quando o cartão volta a aparecer (não foi
 /// desenhado no desenho anterior).
-pub fn quadro_uma_vez(url: &str) -> Option<Quadro> {
+pub fn quadro_uma_vez(url: &str) -> Option<Handle> {
     if crate::desempenho::reduz_animacoes() {
         return quadro(url, false);
     }
@@ -427,7 +414,7 @@ pub fn quadro_uma_vez(url: &str) -> Option<Quadro> {
         return None;
     }
     ULTIMO_USO.store(agora, Ordering::Relaxed);
-    Some(a.quadro_em(t, false))
+    Some(a.quadro_em(t))
 }
 
 /// O que o desenho pediu e ainda não foi buscado: (url, animar).
@@ -540,12 +527,7 @@ pub fn decodifica(url: &str, bytes: &[u8], animar: bool) -> Result<Decodificado,
         let dec =
             image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
         if dec.has_animation() {
-            let mut quadros = Vec::new();
-            let mut fins = Vec::new();
-            let mut acum = 0u64;
-            let mut total_bytes = 0usize;
-            let mut parado = None;
-            let mut tamanho = (1, 1);
+            let mut imgs: Vec<(image::RgbaImage, u64)> = Vec::new();
             for f in dec.into_frames() {
                 let f = f.map_err(|e| e.to_string())?;
                 let (num, den) = f.delay().numer_denom_ms();
@@ -553,25 +535,37 @@ pub fn decodifica(url: &str, bytes: &[u8], animar: bool) -> Result<Decodificado,
                 if ms < 10 {
                     ms = 50;
                 }
-                let img = reduz(f.into_buffer());
-                tamanho = img.dimensions();
-                total_bytes += img.as_raw().len();
-                let h = para_handle(img);
-                if parado.is_none() {
-                    parado = Some(h.clone());
-                    if !animar {
-                        break;
-                    }
+                imgs.push((reduz(f.into_buffer()), ms));
+                if !animar {
+                    break;
                 }
-                acum += ms;
-                quadros.push(h);
-                fins.push(acum);
             }
-            let parado = parado.ok_or("sem quadros")?;
-            let animacao = (animar && quadros.len() > 1).then_some(Animacao {
-                quadros,
-                fins,
-                bytes: total_bytes,
+            let (primeiro, _) = imgs.first().ok_or("sem quadros")?;
+            let tamanho = primeiro.dimensions();
+            let parado = para_handle(primeiro.clone());
+            let animacao = (imgs.len() > 1).then(|| {
+                let bytes: usize = imgs.iter().map(|(i, _)| i.as_raw().len()).sum();
+                // The art has 12 frames a second: one more between each two.
+                let dobra = bytes * 2 <= ORCAMENTO / 2;
+                // The effect plays once: its last frame does not lead to the first.
+                let em_laco = tipo_pelo_caminho(url) != Tipo::Efeito;
+                let (mut quadros, mut fins, mut acum) = (Vec::new(), Vec::new(), 0);
+                for (i, (img, ms)) in imgs.iter().enumerate() {
+                    let proximo = imgs.get(i + 1).or(imgs.first().filter(|_| em_laco));
+                    let entre = proximo.filter(|_| dobra && *ms >= 60);
+                    quadros.push(para_handle(img.clone()));
+                    if let Some((prox, _)) = entre {
+                        fins.push(acum + ms / 2);
+                        quadros.push(para_handle(meio(img, prox)));
+                    }
+                    acum += ms;
+                    fins.push(acum);
+                }
+                Animacao {
+                    bytes: bytes * quadros.len() / imgs.len(),
+                    quadros,
+                    fins,
+                }
             });
             return Ok(Decodificado {
                 tamanho,
@@ -754,6 +748,16 @@ mod testes {
             .unwrap();
         let d = decodifica("/cosmeticos/decoracoes-avatar/webp/x.webp", &png, true).unwrap();
         assert!(d.animacao.is_none());
+    }
+
+    #[test]
+    fn frame_in_between_keeps_what_is_solid() {
+        let px = |c| image::RgbaImage::from_pixel(1, 1, image::Rgba(c));
+        let dois = |a, b| meio(&px(a), &px(b)).get_pixel(0, 0).0;
+        assert_eq!(dois([200, 0, 0, 255], [100, 0, 0, 255]), [150, 0, 0, 255]);
+        // Something that appears: half there, in its own color.
+        assert_eq!(dois([9, 9, 9, 0], [100, 50, 0, 255]), [100, 50, 0, 128]);
+        assert_eq!(dois([0; 4], [0; 4]), [0; 4]);
     }
 
     #[test]

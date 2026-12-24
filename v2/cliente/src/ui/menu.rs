@@ -114,7 +114,9 @@ pub fn sobre_cartao<'a>(
     let fundo = mouse_area(container(space()).width(Length::Fill).height(Length::Fill))
         .on_press(Msg::FechaMenuContexto)
         .on_right_press(Msg::FechaMenuContexto);
-    let posicionado =
-        crate::ui::fluido::ao_lado(crate::ui::efeitos::entrada("previa-perfil", cartao), alvo);
+    // Opaque: a click on a part of the card that does nothing must not reach the
+    // background, which closes it.
+    let cartao = iced::widget::opaque(crate::ui::efeitos::entrada("previa-perfil", cartao));
+    let posicionado = crate::ui::fluido::ao_lado(cartao, alvo);
     iced::widget::stack([base, fundo.into(), posicionado]).into()
 }
