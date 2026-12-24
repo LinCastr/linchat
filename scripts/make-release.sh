@@ -1,11 +1,9 @@
 #!/usr/bin/env bash
-# scripts/make-release.sh — builds the release packages in dist/ from the release
+# scripts/make-release.sh — builds the release package in dist/ from the release
 # binaries (run `cargo build --release` in v2/ first):
-#   linchat-<version>-linux-x86_64.tar.gz       -> LinCastr/linchat-releases
-#   lincast-chat-<version>-linux-x86_64.tar.gz  -> LinCastr/lincast-chat-releases
-# The second has the same files under the old names. The app up to 0.3.1 only
-# updates from that repository and only finds those names; the new app then
-# renames itself (v2/cliente/src/migracao.rs).
+#   linchat-<version>-linux-x86_64.tar.gz  -> LinCastr/linchat
+# While somebody still runs 1.0.0, also to LinCastr/linchat-releases: it is the
+# only place that version looks at.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="$ROOT/v2/target/release"
@@ -51,10 +49,3 @@ echo "Installed to $PREFIX. Close and reopen the app if it was running."
 INNER
 chmod +x "$STAGE/install.sh"
 pack "$NAME"
-
-OLD="lincast-chat-${VERSION}-linux-x86_64"
-rm -rf "$ROOT/dist/$OLD"; mkdir -p "$ROOT/dist/$OLD"
-install -m 755 "$BIN/linchat" "$ROOT/dist/$OLD/lincast-chat"
-install -m 755 "$BIN/linchat-audio" "$ROOT/dist/$OLD/concord-audio"
-install -m 644 "$ICON" "$ROOT/dist/$OLD/"
-pack "$OLD"

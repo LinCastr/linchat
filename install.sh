@@ -5,7 +5,7 @@
 # Downloads the newest release tarball, verifies its SHA-256 and installs it.
 set -euo pipefail
 
-REPO="LinCastr/linchat-releases"
+REPO="LinCastr/linchat"
 
 die() { echo "error: $*" >&2; exit 1; }
 
@@ -17,8 +17,8 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 echo "Looking for the latest release..."
-# The repo also holds old v1 releases, so pick the newest one that ships a
-# linux-x86_64 tarball instead of trusting GitHub's "latest" flag.
+# The newest release that ships a linux-x86_64 tarball, whatever GitHub flags
+# as "latest".
 urls="$(curl -fsSL -H 'Accept: application/vnd.github+json' \
   "https://api.github.com/repos/$REPO/releases?per_page=20" \
   | grep -o '"browser_download_url": *"[^"]*linchat-[^"]*linux-x86_64\.tar\.gz"' \

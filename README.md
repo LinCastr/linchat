@@ -39,7 +39,7 @@ Direct messages and groups, calls that ring, profiles with game lists, and **scr
 curl -fsSL https://raw.githubusercontent.com/LinCastr/linchat/main/install.sh | bash
 ```
 
-Or download `linchat-<version>-linux-x86_64.tar.gz` from the [releases](https://github.com/LinCastr/linchat-releases/releases), extract it and run `./install.sh`.
+Or download `linchat-<version>-linux-x86_64.tar.gz` from the [releases](https://github.com/LinCastr/linchat/releases), extract it and run `./install.sh`.
 
 Requirements: x86_64, glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36), PipeWire, `xdg-desktop-portal` with a ScreenCast backend (e.g. `xdg-desktop-portal-hyprland`), `wpctl` for system volume.
 The app checks for a new release every time it opens and **updates itself** (it downloads the tarball, verifies the SHA-256 published with the release, swaps the binaries and restarts). *Settings → Sistema → Verificar atualização* does the same on demand. Installs in a read-only location (e.g. `/usr/bin` via a package) cannot self-update; use your package manager.

@@ -1,6 +1,6 @@
 [package]
 name = "linchat-audio"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 description = "Captura de áudio por aplicativo (PipeWire). Processo à parte de propósito: NÃO pode linkar o libwebrtc."
 

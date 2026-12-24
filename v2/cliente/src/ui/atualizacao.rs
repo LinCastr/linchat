@@ -15,10 +15,9 @@ use serde::Deserialize;
 
 use crate::{Msg, negrito, tema};
 
-/// Repositório público de binários. O antigo, `lincast-chat-releases`, continua
-/// existindo sem mudar de nome: o app até a 0.3.1 só aceita links dele, e é por
-/// lá que recebe a versão que troca o nome (ver `migracao.rs`).
-pub const REPO_RELEASES: &str = "LinCastr/linchat-releases";
+/// Public repository, code and packages. 1.0.0 only looks at `linchat-releases`,
+/// so releases also go there while somebody still runs it.
+pub const REPO_RELEASES: &str = "LinCastr/linchat";
 /// De quanto em quanto tempo rechecar, para quem deixa o app aberto por dias.
 pub const INTERVALO_RECHECAGEM_SEG: u64 = 6 * 60 * 60;
 
@@ -375,8 +374,8 @@ mod tests {
 
     #[test]
     fn release_traz_pacote_e_hash_so_do_repo_de_releases() {
-        let json = r#"[{"tag_name":"v9.0.0","html_url":"https://github.com/LinCastr/linchat-releases/releases/tag/v9.0.0","assets":[
-          {"name":"linchat-9.0.0-linux-x86_64.tar.gz","browser_download_url":"https://github.com/LinCastr/linchat-releases/releases/download/v9.0.0/linchat-9.0.0-linux-x86_64.tar.gz"},
+        let json = r#"[{"tag_name":"v9.0.0","html_url":"https://github.com/LinCastr/linchat/releases/tag/v9.0.0","assets":[
+          {"name":"linchat-9.0.0-linux-x86_64.tar.gz","browser_download_url":"https://github.com/LinCastr/linchat/releases/download/v9.0.0/linchat-9.0.0-linux-x86_64.tar.gz"},
           {"name":"linchat-9.0.0-linux-x86_64.tar.gz.sha256","browser_download_url":"https://evil.example/x.sha256"}]}]"#;
         let i = interpreta_releases(json, "0.1.0").unwrap();
         assert!(i.pacote.is_some());
@@ -395,7 +394,7 @@ mod tests {
         assert!(!eh_mais_nova("lixo", "0.1.0"));
     }
 
-    const REPO: &str = "https://github.com/LinCastr/linchat-releases/releases/tag";
+    const REPO: &str = "https://github.com/LinCastr/linchat/releases/tag";
 
     fn rel(tag: &str, asset: &str, extra: &str) -> String {
         format!(
