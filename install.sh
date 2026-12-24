@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Lincast Chat one-line installer (Linux x86_64).
-#   curl -fsSL https://raw.githubusercontent.com/LinCastr/lincast-chat/main/install.sh | bash
-# Extra arguments go to the packaged installer, e.g.:  ... | bash -s -- --prefix /opt/lincast
+# Linchat (formerly Lincast Chat) one-line installer (Linux x86_64).
+#   curl -fsSL https://raw.githubusercontent.com/LinCastr/linchat/main/install.sh | bash
+# Extra arguments go to the packaged installer, e.g.:  ... | bash -s -- --prefix /opt/linchat
 # Downloads the newest release tarball, verifies its SHA-256 and installs it.
 set -euo pipefail
 

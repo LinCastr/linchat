@@ -1,8 +1,10 @@
 <p align="center">
-  <img src="logo/concord-icone.png" alt="Lincast Chat Logo" width="128">
+  <img src="logo/linchat-icone.png" alt="Linchat logo" width="128">
 </p>
 
-# Lincast Chat
+# Linchat
+
+Formerly Lincast Chat. Until version 1.0 is out, the packages and the installed app still use the old name.
 
 Voice, video and text chat for groups of friends, with a self-hostable server and a native Linux client.
 Direct messages and groups, calls that ring, profiles with game lists, and **screen sharing with per-application (or whole-PC) audio on Wayland**.
@@ -32,7 +34,7 @@ Direct messages and groups, calls that ring, profiles with game lists, and **scr
 One line (downloads the latest release, verifies its SHA-256 and installs to `~/.local`):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/LinCastr/lincast-chat/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/LinCastr/linchat/main/install.sh | bash
 ```
 
 Prefer to read the script first? It is [`install.sh`](install.sh). Packages are also on the [releases page](https://github.com/LinCastr/lincast-chat-releases/releases): extract `lincast-chat-<version>-linux-x86_64.tar.gz` and run `./install.sh --user`.
