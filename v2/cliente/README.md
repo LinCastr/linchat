@@ -59,7 +59,7 @@ LINCAST_SERVIDOR=http://localhost:8099 ./target/release/lincast-chat
 [Desktop Entry]
 Name=Lincast Chat
 Exec=/caminho/para/v2/target/release/lincast-chat
-Icon=/caminho/para/logo/concord-icone.png
+Icon=/caminho/para/logo/linchat-icone.png
 Type=Application
 Categories=Network;Chat;
 ```
