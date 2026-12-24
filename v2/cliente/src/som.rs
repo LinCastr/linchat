@@ -3,9 +3,12 @@
 //! Os sons são sintetizados diretamente em memória em formato WAV PCM (16-bit, 44.1kHz)
 //! sem depender de arquivos externos pesados ou de bibliotecas C conflitantes com o libwebrtc.
 
-use std::f32::consts::PI;
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::timbre::{ABAFADO, Filtro, GRAVE, MADEIRA, Mesa, Ruido, TAXA, VIDRO, serra};
 
 /// Lista dos sons disponíveis no soundboard da sala.
 pub const SONS: &[(&str, &str)] = &[
@@ -39,356 +42,453 @@ pub fn aplica_volume(wav: &mut [u8], volume: u8) {
     }
 }
 
-const TAXA_AMOSTRAGEM: u32 = 44100;
-
-/// Gera um container WAV mono PCM 16-bit a partir de amostras f32 em [-1.0, 1.0].
-pub fn gera_wav(amostras: &[f32], taxa: u32) -> Vec<u8> {
-    let num_amostras = amostras.len() as u32;
-    let tamanho_dados = num_amostras * 2;
-    let tamanho_total = 36 + tamanho_dados;
-
-    let mut wav = Vec::with_capacity((44 + tamanho_dados) as usize);
-
-    // RIFF chunk descriptor
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&tamanho_total.to_le_bytes());
-    wav.extend_from_slice(b"WAVE");
-
-    // fmt sub-chunk
-    wav.extend_from_slice(b"fmt ");
-    wav.extend_from_slice(&16u32.to_le_bytes()); // tamanho do sub-chunk
-    wav.extend_from_slice(&1u16.to_le_bytes()); // áudio PCM = 1
-    wav.extend_from_slice(&1u16.to_le_bytes()); // canais = 1 (mono)
-    wav.extend_from_slice(&taxa.to_le_bytes()); // taxa de amostragem
-    wav.extend_from_slice(&(taxa * 2).to_le_bytes()); // byte rate (taxa * canais * 2)
-    wav.extend_from_slice(&2u16.to_le_bytes()); // block align
-    wav.extend_from_slice(&16u16.to_le_bytes()); // bits por amostra
-
-    // data sub-chunk
-    wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&tamanho_dados.to_le_bytes());
-
-    for &s in amostras {
-        let limitado = s.clamp(-1.0, 1.0);
-        let valor_i16 = (limitado * 32767.0) as i16;
-        wav.extend_from_slice(&valor_i16.to_le_bytes());
-    }
-
-    wav
-}
-
 /// Sintetiza um som específico pelo identificador, retornando os bytes WAV completos.
 pub fn sintetiza_som(id: &str) -> Option<Vec<u8>> {
-    let taxa = TAXA_AMOSTRAGEM as f32;
-
-    match id {
+    let mut m;
+    let sala = match id {
+        // Stadium horn: three short blasts and a long one.
         "buzina" => {
-            // Dente de serra duplo 233Hz e 349.5Hz com decaimento suave (0.7s)
-            let dur = 0.7;
-            let total = (dur * taxa) as usize;
-            let mut amostras = Vec::with_capacity(total);
-            for i in 0..total {
-                let t = i as f32 / taxa;
-                let env = (1.0 - t / dur).max(0.0).powf(0.8);
-                let d1 = 2.0 * ((t * 233.0).fract()) - 1.0;
-                let d2 = 2.0 * ((t * 349.5).fract()) - 1.0;
-                amostras.push((d1 * 0.5 + d2 * 0.35) * env * 0.6);
+            m = Mesa::nova(1.7);
+            for (inicio, dur) in [(0.0, 0.11), (0.16, 0.11), (0.32, 0.11), (0.48, 0.75)] {
+                let mut f = Filtro::default();
+                m.soma(inicio, dur, 0.0, |t| {
+                    let subida = 1.0 - 0.05 * (-t * 45.0).exp();
+                    let corneta = serra(466.2 * subida, t) + 0.8 * serra(587.3 * subida, t);
+                    f.grave((corneta * 1.8).tanh(), 3200.0)
+                });
             }
-            Some(gera_wav(&amostras, TAXA_AMOSTRAGEM))
+            0.25
         }
+        // Snare roll that swells into a crash.
         "tambor" => {
-            // 14 batidas curtas de ruído filtrado seguidas de boom grave (90Hz) aos 0.8s
-            let dur = 1.15;
-            let total = (dur * taxa) as usize;
-            let mut amostras = vec![0.0f32; total];
-            let mut seed = 12345u32;
-            for batida in 0..14 {
-                let inicio = (batida as f32 * 0.055 * taxa) as usize;
-                let tam_batida = (0.045 * taxa) as usize;
-                for i in 0..tam_batida {
-                    if inicio + i < total {
-                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                        let ruido = (seed as f32 / u32::MAX as f32) * 2.0 - 1.0;
-                        let env = 1.0 - (i as f32 / tam_batida as f32);
-                        amostras[inicio + i] += ruido * env * 0.45;
-                    }
-                }
+            m = Mesa::nova(2.4);
+            let mut r = Ruido::novo(7);
+            for i in 0..26 {
+                let forca = 0.18 + 0.5 * (i as f32 / 25.0).powi(2);
+                let lado = if i % 2 == 0 { -0.25 } else { 0.25 };
+                caixa(&mut m, &mut r, i as f32 * 0.045, forca, lado);
             }
-            // boom final
-            let inicio_boom = (0.8 * taxa) as usize;
-            let tam_boom = (0.35 * taxa) as usize;
-            for i in 0..tam_boom {
-                if inicio_boom + i < total {
-                    let t = i as f32 / taxa;
-                    let env = (1.0 - t / 0.35).max(0.0).powf(1.5);
-                    let tom = (2.0 * PI * 90.0 * t).sin();
-                    amostras[inicio_boom + i] += tom * env * 0.7;
-                }
-            }
-            Some(gera_wav(&amostras, TAXA_AMOSTRAGEM))
+            bumbo(&mut m, 1.2, 1.0);
+            prato(&mut m, &mut r, 1.2, 1.1, 0.6);
+            0.18
         }
+        // Ba dum tss.
         "rimshot" => {
-            // Toque duplo e prato: 180Hz triângulo (0.12s), 140Hz triângulo (0.14s) aos 0.16s, prato aos 0.34s
-            let dur = 0.75;
-            let total = (dur * taxa) as usize;
-            let mut amostras = vec![0.0f32; total];
-
-            // toque 1
-            let limite1 = (0.12 * taxa) as usize;
-            for (i, val) in amostras.iter_mut().enumerate().take(limite1) {
-                let t = i as f32 / taxa;
-                let env = 1.0 - t / 0.12;
-                let tri = 2.0 * (2.0 * (t * 180.0).fract() - 1.0).abs() - 1.0;
-                *val += tri * env * 0.5;
-            }
-            // toque 2
-            let offset2 = (0.16 * taxa) as usize;
-            for i in 0..((0.14 * taxa) as usize) {
-                if offset2 + i < total {
-                    let t = i as f32 / taxa;
-                    let env = 1.0 - t / 0.14;
-                    let tri = 2.0 * (2.0 * (t * 140.0).fract() - 1.0).abs() - 1.0;
-                    amostras[offset2 + i] += tri * env * 0.5;
-                }
-            }
-            // prato de ruído
-            let offset3 = (0.34 * taxa) as usize;
-            let mut seed = 54321u32;
-            for i in 0..((0.38 * taxa) as usize) {
-                if offset3 + i < total {
-                    let t = i as f32 / taxa;
-                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                    let ruido = (seed as f32 / u32::MAX as f32) * 2.0 - 1.0;
-                    let env = (1.0 - t / 0.38).max(0.0).powf(2.0);
-                    amostras[offset3 + i] += ruido * env * 0.45;
-                }
-            }
-            Some(gera_wav(&amostras, TAXA_AMOSTRAGEM))
+            m = Mesa::nova(1.5);
+            let mut r = Ruido::novo(11);
+            tom(&mut m, 0.0, 190.0, -0.3);
+            tom(&mut m, 0.17, 130.0, 0.3);
+            bumbo(&mut m, 0.42, 0.7);
+            prato(&mut m, &mut r, 0.42, 0.9, 0.55);
+            0.15
         }
         "moeda" => {
-            // 988Hz quadrada por 0.08s, depois 1319Hz quadrada por 0.35s
-            let dur = 0.45;
-            let total = (dur * taxa) as usize;
-            let mut amostras = Vec::with_capacity(total);
-            for i in 0..total {
-                let t = i as f32 / taxa;
-                if t < 0.08 {
-                    let sq = if (t * 988.0).fract() < 0.5 { 0.5 } else { -0.5 };
-                    amostras.push(sq * 0.5);
-                } else {
-                    let t2 = t - 0.08;
-                    let env = (1.0 - t2 / 0.37).max(0.0).powf(1.8);
-                    let sq = if (t * 1319.0).fract() < 0.5 {
-                        0.5
-                    } else {
-                        -0.5
-                    };
-                    amostras.push(sq * env * 0.5);
-                }
-            }
-            Some(gera_wav(&amostras, TAXA_AMOSTRAGEM))
+            m = Mesa::nova(1.2);
+            m.nota(VIDRO, 987.77, 0.0, 0.7, -0.1);
+            m.nota(VIDRO, 1318.51, 0.085, 1.0, 0.1);
+            m.nota(VIDRO, 2637.02, 0.085, 0.25, 0.3);
+            0.18
         }
+        // Two flat, low buzzes.
         "erro" => {
-            // Duas notas graves quadradas: 160Hz por 0.22s, pausa curta, 120Hz por 0.3s
-            let dur = 0.56;
-            let total = (dur * taxa) as usize;
-            let mut amostras = Vec::with_capacity(total);
-            for i in 0..total {
-                let t = i as f32 / taxa;
-                if t < 0.22 {
-                    let env = (1.0 - t / 0.22).max(0.0);
-                    let sq = if (t * 160.0).fract() < 0.5 { 0.6 } else { -0.6 };
-                    amostras.push(sq * env * 0.6);
-                } else if (0.24..0.54).contains(&t) {
-                    let t2 = t - 0.24;
-                    let env = (1.0 - t2 / 0.30).max(0.0);
-                    let sq = if (t * 120.0).fract() < 0.5 { 0.6 } else { -0.6 };
-                    amostras.push(sq * env * 0.6);
-                } else {
-                    amostras.push(0.0);
-                }
+            m = Mesa::nova(0.9);
+            for (inicio, dur, freq) in [(0.0, 0.16, 196.0), (0.21, 0.42, 147.0)] {
+                let mut f = Filtro::default();
+                m.soma(inicio, dur, 0.0, |t| {
+                    f.grave(serra(freq, t) + serra(freq * 1.06, t), 1100.0)
+                });
             }
-            Some(gera_wav(&amostras, TAXA_AMOSTRAGEM))
+            0.10
         }
+        // Brass: ta-ta-ta-taaa, ending on the full chord.
         "fanfarra" => {
-            // Arpeggio brilhante: 523Hz, 659Hz, 784Hz, 1047Hz em triângulos espaçados por 0.11s
-            let dur = 0.75;
-            let total = (dur * taxa) as usize;
-            let mut amostras = vec![0.0f32; total];
-            let notas = [523.0f32, 659.0, 784.0, 1047.0];
-            for (idx, &freq) in notas.iter().enumerate() {
-                let offset = (idx as f32 * 0.11 * taxa) as usize;
-                let tam_nota = (0.35 * taxa) as usize;
-                for i in 0..tam_nota {
-                    if offset + i < total {
-                        let t = i as f32 / taxa;
-                        let env = (1.0 - t / 0.35).max(0.0).powf(1.2);
-                        let tri = 2.0 * (2.0 * (t * freq).fract() - 1.0).abs() - 1.0;
-                        amostras[offset + i] += tri * env * 0.35;
-                    }
-                }
+            m = Mesa::nova(2.3);
+            let mut metal = |inicio: f32, dur: f32, freq: f32, lado: f32| {
+                let mut f = Filtro::default();
+                m.soma(inicio, dur, lado, |t| {
+                    let brilho =
+                        700.0 + 2600.0 * (t / 0.05).min(1.0) * (0.45 + 0.55 * (-t * 3.0).exp());
+                    let vibrato =
+                        1.0 + 0.004 * (std::f32::consts::TAU * 5.5 * t).sin() * (t * 2.0).min(1.0);
+                    f.grave(serra(freq * vibrato, t), brilho) * (1.0 - 0.35 * t / dur)
+                });
+            };
+            for inicio in [0.0, 0.14, 0.28] {
+                metal(inicio, 0.11, 392.0, 0.0);
+                metal(inicio, 0.11, 493.88, 0.3);
             }
-            Some(gera_wav(&amostras, TAXA_AMOSTRAGEM))
+            for (freq, lado) in [(392.0, -0.4), (523.25, 0.0), (659.25, 0.4), (783.99, 0.1)] {
+                metal(0.44, 1.05, freq, lado);
+            }
+            0.32
         }
         "laser" => {
-            // Queda exponencial rápida de 1800Hz para 120Hz em dente-de-serra (0.34s)
-            let dur = 0.34;
-            let total = (dur * taxa) as usize;
-            let mut amostras = Vec::with_capacity(total);
-            let mut fase = 0.0f32;
-            for i in 0..total {
-                let t = i as f32 / taxa;
-                let progresso = t / dur;
-                let freq = 1800.0 * (120.0f32 / 1800.0).powf(progresso);
-                fase += freq / taxa;
-                let env = (1.0 - progresso).max(0.0);
-                let saw = 2.0 * fase.fract() - 1.0;
-                amostras.push(saw * env * 0.5);
+            m = Mesa::nova(0.9);
+            for (inicio, lado) in [(0.0, -0.5), (0.17, 0.5)] {
+                let mut fase = 0.0_f32;
+                m.soma(inicio, 0.24, lado, |t| {
+                    let freq = 180.0 + 2600.0 * (-t * 16.0).exp();
+                    fase = (fase + freq / TAXA as f32).fract();
+                    let onda = (std::f32::consts::TAU * fase).sin();
+                    (onda * 2.5).tanh() * (-t * 9.0).exp()
+                });
             }
-            Some(gera_wav(&amostras, TAXA_AMOSTRAGEM))
+            0.25
         }
+        // A bubble: quick rise in pitch.
         "pop" => {
-            // Senoide subindo rápido de 420Hz para 900Hz em 0.1s
-            let dur = 0.12;
-            let total = (dur * taxa) as usize;
-            let mut amostras = Vec::with_capacity(total);
-            let mut fase = 0.0f32;
-            for i in 0..total {
-                let t = i as f32 / taxa;
-                let prog = (t / dur).min(1.0);
-                let freq = 420.0 + (900.0 - 420.0) * prog;
-                fase += freq / taxa;
-                let env = (1.0 - prog).max(0.0).powf(2.0);
-                let s = (2.0 * PI * fase).sin();
-                amostras.push(s * env * 0.6);
-            }
-            Some(gera_wav(&amostras, TAXA_AMOSTRAGEM))
+            m = Mesa::nova(0.45);
+            let mut fase = 0.0_f32;
+            m.soma(0.0, 0.12, 0.0, |t| {
+                let freq = 320.0 + 900.0 * (t / 0.06).min(1.0).powi(2);
+                fase += freq / TAXA as f32;
+                (std::f32::consts::TAU * fase).sin() * (-t * 28.0).exp()
+            });
+            0.12
         }
+        // Referee whistle: two close tones chopped by the pea.
         "apito" => {
-            // Apito agudo com leve trinado (1900Hz seguido de 2300Hz)
-            let dur = 0.42;
-            let total = (dur * taxa) as usize;
-            let mut amostras = Vec::with_capacity(total);
-            for i in 0..total {
-                let t = i as f32 / taxa;
-                let freq = if t < 0.18 { 1900.0 } else { 2300.0 };
-                let env = (1.0 - t / dur).max(0.0).powf(0.8);
-                let s = (2.0 * PI * freq * t).sin();
-                amostras.push(s * env * 0.45);
+            m = Mesa::nova(1.3);
+            for (inicio, dur) in [(0.0, 0.14), (0.2, 0.62)] {
+                let mut r = Ruido::novo(3);
+                let mut f = Filtro::default();
+                m.soma(inicio, dur, 0.0, |t| {
+                    let tau = std::f32::consts::TAU;
+                    let bolinha = 0.65 + 0.35 * (tau * 38.0 * t).sin();
+                    let tom = (tau * 2350.0 * t).sin() + 0.7 * (tau * 2510.0 * t).sin();
+                    tom * bolinha + f.agudo(r.proximo(), 2500.0) * 0.18
+                });
             }
-            Some(gera_wav(&amostras, TAXA_AMOSTRAGEM))
+            0.20
         }
+        // Heartbeat, twice.
         "batida" => {
-            // Batimento cardíaco: duas batidas graves de 60Hz e 55Hz
-            let dur = 0.52;
-            let total = (dur * taxa) as usize;
-            let mut amostras = vec![0.0f32; total];
-            // batida 1
-            let limite1 = (0.18 * taxa) as usize;
-            for (i, val) in amostras.iter_mut().enumerate().take(limite1) {
-                let t = i as f32 / taxa;
-                let env = (1.0 - t / 0.18).max(0.0).powf(1.5);
-                let s = (2.0 * PI * 60.0 * t).sin();
-                *val += s * env * 0.7;
+            m = Mesa::nova(1.9);
+            for inicio in [0.0, 0.85] {
+                bumbo(&mut m, inicio, 1.0);
+                bumbo(&mut m, inicio + 0.2, 0.7);
             }
-            // batida 2
-            let offset2 = (0.28 * taxa) as usize;
-            for i in 0..((0.22 * taxa) as usize) {
-                if offset2 + i < total {
-                    let t = i as f32 / taxa;
-                    let env = (1.0 - t / 0.22).max(0.0).powf(1.5);
-                    let s = (2.0 * PI * 55.0 * t).sin();
-                    amostras[offset2 + i] += s * env * 0.7;
-                }
-            }
-            Some(gera_wav(&amostras, TAXA_AMOSTRAGEM))
+            0.06
         }
-        _ => None,
+        _ => return None,
+    };
+    m.sala(sala);
+    // Sustained sounds are much louder than plucked ones at the same peak.
+    Some(m.wav(match id {
+        "buzina" | "apito" => 0.28,
+        "laser" => 0.42,
+        _ => 0.6,
+    }))
+}
+
+fn bumbo(m: &mut Mesa, inicio: f32, forca: f32) {
+    let mut fase = 0.0_f32;
+    m.soma(inicio, 0.4, 0.0, |t| {
+        fase += (52.0 + 110.0 * (-t * 38.0).exp()) / TAXA as f32;
+        let corpo = (std::f32::consts::TAU * fase).sin();
+        // A little saturation, so small speakers still hear it.
+        (corpo * 1.6).tanh() * (-t * 9.0).exp() * forca
+    });
+}
+
+fn tom(m: &mut Mesa, inicio: f32, freq: f32, lado: f32) {
+    let mut fase = 0.0_f32;
+    m.soma(inicio, 0.32, lado, |t| {
+        fase += freq * (1.0 + 0.5 * (-t * 30.0).exp()) / TAXA as f32;
+        (std::f32::consts::TAU * fase).sin() * (-t * 13.0).exp()
+    });
+}
+
+fn caixa(m: &mut Mesa, r: &mut Ruido, inicio: f32, forca: f32, lado: f32) {
+    let mut f = Filtro::default();
+    m.soma(inicio, 0.12, lado, |t| {
+        let esteira = f.agudo(r.proximo(), 1400.0) * (-t * 34.0).exp();
+        let pele = (std::f32::consts::TAU * 195.0 * t).sin() * (-t * 45.0).exp();
+        (esteira * 0.8 + pele * 0.6) * forca
+    });
+}
+
+fn prato(m: &mut Mesa, r: &mut Ruido, inicio: f32, dur: f32, forca: f32) {
+    let (mut fe, mut fd) = (Filtro::default(), Filtro::default());
+    m.soma(inicio, dur, -0.4, |t| {
+        fe.agudo(r.proximo(), 5200.0) * (-t * 4.5).exp() * forca
+    });
+    m.soma(inicio, dur, 0.4, |t| {
+        fd.agudo(r.proximo(), 6000.0) * (-t * 5.0).exp() * forca
+    });
+}
+
+/// My own voice back, in the microphone test: a WAV that never ends.
+pub struct Volta(Child);
+
+impl Volta {
+    pub fn abre() -> Option<Volta> {
+        let mut filho = abre_tocador()?;
+        let mut cabeca = Vec::with_capacity(44);
+        cabeca.extend(b"RIFF\xff\xff\xff\x7fWAVEfmt \x10\0\0\0\x01\0\x01\0");
+        cabeca.extend(48_000u32.to_le_bytes());
+        cabeca.extend(96_000u32.to_le_bytes());
+        cabeca.extend(b"\x02\0\x10\0data\xdb\xff\xff\x7f");
+        filho.stdin.as_mut()?.write_all(&cabeca).ok()?;
+        Some(Volta(filho))
+    }
+
+    /// 48 kHz mono.
+    pub fn toca(&mut self, quadro: &[i16]) {
+        let bytes: Vec<u8> = quadro.iter().flat_map(|s| s.to_le_bytes()).collect();
+        if let Some(e) = &mut self.0.stdin {
+            let _ = e.write_all(&bytes);
+        }
     }
 }
 
-/// Envia o buffer WAV para o tocador de áudio do sistema (`pw-play`, `paplay` ou `aplay`).
-pub fn reproduz_wav(wav: &[u8]) {
-    let players = [
-        ("pw-play", &["-"][..]),
-        ("paplay", &[][..]),
-        ("aplay", &["-q", "-"][..]),
-    ];
+impl Drop for Volta {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
 
-    for (cmd, args) in players {
-        if let Ok(mut child) = Command::new(cmd)
-            .args(args)
+/// O tocador de áudio do sistema, lendo um WAV da entrada padrão.
+fn abre_tocador() -> Option<Child> {
+    [
+        ("pw-play", &["-"][..]),
+        ("paplay", &["--client-name=linchat-som"][..]),
+        ("aplay", &["-q", "-"][..]),
+    ]
+    .iter()
+    .find_map(|(cmd, args)| {
+        Command::new(cmd)
+            .args(*args)
+            // Marks the app's own sounds, so that sharing the whole PC's audio
+            // leaves them out (`linchat-audio`, `SONS_DO_APP`).
+            .env("PIPEWIRE_PROPS", "{ application.name = linchat-som }")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-        {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(wav);
-            }
-            let _ = child.wait();
-            return;
+            .ok()
+    })
+}
+
+/// Envia o buffer WAV para o tocador de áudio do sistema.
+pub fn reproduz_wav(wav: &[u8]) {
+    if let Some(mut filho) = abre_tocador() {
+        if let Some(mut entrada) = filho.stdin.take() {
+            let _ = entrada.write_all(wav);
         }
+        let _ = filho.wait();
     }
 }
 
-/// O toque de chamada: arpejo curto repetido, como no protótipo (triângulo
-/// com decaimento), seguido de um respiro. Sem arquivo de terceiros.
-pub fn sintetiza_toque() -> Vec<u8> {
-    let taxa = TAXA_AMOSTRAGEM as f32;
-    let total = (2.2 * taxa) as usize;
-    let mut amostras = vec![0.0_f32; total];
-    // (frequência, início em segundos)
-    let notas = [
-        (659.25_f32, 0.0_f32),
-        (783.99, 0.16),
-        (987.77, 0.32),
-        (783.99, 0.62),
-        (987.77, 0.78),
+/// Which side of the call is hearing the ring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Toque {
+    /// Somebody is calling me: a melody.
+    Recebendo,
+    /// I am calling and nobody answered yet: two soft notes and a pause.
+    Chamando,
+}
+
+/// Melody of a received call, picked in the settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Melodia {
+    #[default]
+    Dedilhado,
+    Marimba,
+    Piano,
+    Discreto,
+}
+
+impl Melodia {
+    pub const TODAS: [Melodia; 4] = [
+        Melodia::Dedilhado,
+        Melodia::Marimba,
+        Melodia::Piano,
+        Melodia::Discreto,
     ];
-    for (freq, inicio) in notas {
-        let dur = 0.35_f32;
-        let i0 = (inicio * taxa) as usize;
-        let n = (dur * taxa) as usize;
-        for k in 0..n {
-            let t = k as f32 / taxa;
-            let fase = (t * freq).fract();
-            // Onda triangular.
-            let tri = 4.0 * (fase - 0.5).abs() - 1.0;
-            let ataque = (t / 0.01).min(1.0);
-            let queda = (-t * 9.0).exp();
-            if let Some(a) = amostras.get_mut(i0 + k) {
-                *a += tri * 0.18 * ataque * queda;
-            }
-        }
+}
+
+impl std::fmt::Display for Melodia {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Melodia::Dedilhado => "Dedilhado",
+            Melodia::Marimba => "Marimba",
+            Melodia::Piano => "Piano elétrico",
+            Melodia::Discreto => "Discreto",
+        })
     }
-    gera_wav(&amostras, TAXA_AMOSTRAGEM)
+}
+
+// Notes of the rings, in Hz. All of them sit below 600 Hz on purpose: the ear
+// tires quickly of anything that repeats around 2-4 kHz.
+const RE3: f32 = 146.83;
+const SOL3: f32 = 196.0;
+const LA3: f32 = 220.0;
+const SI3: f32 = 246.94;
+const DOS4: f32 = 277.18;
+const RE4: f32 = 293.66;
+const MI4: f32 = 329.63;
+const FAS4: f32 = 369.99;
+const SOL4: f32 = 392.0;
+const LA4: f32 = 440.0;
+const SI4: f32 = 493.88;
+
+/// One lap of the ring, played in a loop: a phrase and then a pause.
+pub fn sintetiza_toque(qual: Toque, melodia: Melodia) -> Vec<u8> {
+    use crate::timbre::{CORDA, PIANO};
+    let (voz, passo, volta, notas): (_, f32, f32, &[(f32, f32, f32)]) = match (qual, melodia) {
+        // (step, note, strength)
+        (Toque::Chamando, _) => (
+            PIANO,
+            0.42,
+            4.0,
+            &[
+                (0.0, RE3, 0.35),
+                (0.0, LA3, 0.7),
+                (0.0, RE4, 0.6),
+                (1.0, RE4, 0.45),
+                (1.0, FAS4, 0.6),
+            ],
+        ),
+        (_, Melodia::Dedilhado) => (
+            CORDA,
+            0.2,
+            3.0,
+            &[
+                (0.0, RE3, 0.7),
+                (0.0, RE4, 0.8),
+                (1.0, LA4, 0.7),
+                (2.0, FAS4, 0.8),
+                (3.5, MI4, 0.75),
+                (4.5, FAS4, 0.6),
+            ],
+        ),
+        (_, Melodia::Marimba) => (
+            MADEIRA,
+            0.19,
+            4.4,
+            &[
+                (0.0, RE4, 0.9),
+                (1.0, FAS4, 0.7),
+                (2.0, LA4, 0.85),
+                (4.0, FAS4, 0.6),
+                (5.0, SI4, 0.85),
+                (7.0, LA4, 0.6),
+                (8.0, SOL4, 0.85),
+                (10.0, MI4, 0.7),
+                (11.0, FAS4, 0.85),
+                (13.0, RE4, 0.8),
+            ],
+        ),
+        (_, Melodia::Piano) => (
+            PIANO,
+            0.24,
+            5.2,
+            &[
+                (0.0, RE3, 0.7),
+                (0.1, LA3, 0.5),
+                (0.2, DOS4, 0.5),
+                (0.3, FAS4, 0.6),
+                (3.0, LA4, 0.5),
+                (4.5, MI4, 0.5),
+                (8.0, SOL3, 0.7),
+                (8.1, SI3, 0.5),
+                (8.2, RE4, 0.5),
+                (8.3, FAS4, 0.6),
+            ],
+        ),
+        (_, Melodia::Discreto) => (
+            CORDA,
+            0.26,
+            3.8,
+            &[
+                (0.0, RE4, 0.8),
+                (1.0, LA4, 0.6),
+                (5.0, RE4, 0.7),
+                (6.0, FAS4, 0.55),
+            ],
+        ),
+    };
+    let mut m = Mesa::nova(volta);
+    for (i, &(quando, freq, forca)) in notas.iter().enumerate() {
+        let lado = if i % 2 == 0 { -0.25 } else { 0.25 };
+        m.nota(voz, freq, quando * passo, forca, lado);
+    }
+    m.sala(0.3);
+    m.abafa(2600.0);
+    m.wav(match (qual, melodia) {
+        (Toque::Chamando, _) => 0.32,
+        (_, Melodia::Discreto) => 0.36,
+        _ => 0.5,
+    })
 }
 
 /// Toca o toque em laço até ser largado (o `Drop` para).
 pub struct ToqueSonoro {
-    parar: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub qual: Toque,
+    parar: Arc<AtomicBool>,
+    /// The player running now: answering has to cut it, not wait for the lap.
+    tocador: Arc<Mutex<Option<Child>>>,
 }
 
 impl ToqueSonoro {
-    pub fn inicia(volume: u8) -> Self {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let parar = std::sync::Arc::new(AtomicBool::new(false));
-        let flag = parar.clone();
+    /// `uma_vez` plays a single lap (listening to it in the settings).
+    pub fn inicia(qual: Toque, melodia: Melodia, volume: u8, uma_vez: bool) -> Self {
+        let parar = Arc::new(AtomicBool::new(false));
+        let tocador = Arc::new(Mutex::new(None));
+        let (flag, atual) = (parar.clone(), tocador.clone());
         std::thread::spawn(move || {
-            let mut wav = sintetiza_toque();
+            let mut wav = sintetiza_toque(qual, melodia);
             aplica_volume(&mut wav, volume);
             while !flag.load(Ordering::Relaxed) {
-                reproduz_wav(&wav);
+                let Some(mut filho) = abre_tocador() else {
+                    return;
+                };
+                let entrada = filho.stdin.take();
+                *atual.lock().unwrap() = Some(filho);
+                // Dropped between the check above and now: nobody else kills it.
+                if flag.load(Ordering::Relaxed) {
+                    mata(&atual);
+                    return;
+                }
+                if let Some(mut e) = entrada {
+                    let _ = e.write_all(&wav);
+                }
+                // Polling, not `wait`: that would hold the lock `Drop` needs.
+                while atual
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .is_some_and(|f| matches!(f.try_wait(), Ok(None)))
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                }
+                if uma_vez {
+                    return;
+                }
             }
         });
-        Self { parar }
+        Self {
+            qual,
+            parar,
+            tocador,
+        }
+    }
+}
+
+fn mata(tocador: &Mutex<Option<Child>>) {
+    if let Some(mut f) = tocador.lock().unwrap().take() {
+        let _ = f.kill();
+        let _ = f.wait();
     }
 }
 
 impl Drop for ToqueSonoro {
     fn drop(&mut self) {
-        self.parar.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.parar.store(true, Ordering::Relaxed);
+        mata(&self.tocador);
     }
 }
 
@@ -410,82 +510,105 @@ pub enum Retorno {
     AlguemParouDeAssistir,
     OutroEntrou,
     OutroSaiu,
+    /// A message arrived in a conversation that is not on screen.
+    Mensagem,
+    /// Chess: a piece on the board, a capture, a check, the end of the game.
+    XadrezLance,
+    XadrezCaptura,
+    XadrezXeque,
+    XadrezFim,
+    /// A brilliant move in the review of a game.
+    XadrezBrilhante,
 }
 
-/// Notas de cada retorno: (frequência em Hz, início em s, duração em s, onda).
-/// Onda: 0 seno, 1 triângulo, 2 quadrada suave.
-fn notas_do_retorno(r: Retorno) -> &'static [(f32, f32, f32, u8)] {
+/// (instrument, frequency, start, strength).
+type Nota = (&'static [(f32, f32, f32)], f32, f32, f32);
+
+/// My own actions sound wooden and warm; other people's, like glass. Turning on
+/// goes up, turning off comes back down.
+fn notas_do_retorno(r: Retorno) -> &'static [Nota] {
     match r {
-        // Mic: dois tons curtos, descendo ao mutar e subindo ao abrir.
-        Retorno::MicMudo => &[(520.0, 0.0, 0.07, 0), (330.0, 0.07, 0.10, 0)],
-        Retorno::MicAberto => &[(330.0, 0.0, 0.07, 0), (520.0, 0.07, 0.10, 0)],
-        // Fone: três tons mais graves, para não confundir com o mic.
+        Retorno::MicMudo => &[(ABAFADO, 587.33, 0.0, 0.8), (ABAFADO, 392.0, 0.075, 1.0)],
+        Retorno::MicAberto => &[(ABAFADO, 392.0, 0.0, 0.8), (ABAFADO, 587.33, 0.075, 1.0)],
         Retorno::FoneDesligado => &[
-            (440.0, 0.0, 0.06, 1),
-            (330.0, 0.06, 0.06, 1),
-            (220.0, 0.12, 0.12, 1),
+            (ABAFADO, 493.88, 0.0, 0.8),
+            (ABAFADO, 369.99, 0.07, 0.9),
+            (ABAFADO, 246.94, 0.14, 1.0),
         ],
         Retorno::FoneLigado => &[
-            (220.0, 0.0, 0.06, 1),
-            (330.0, 0.06, 0.06, 1),
-            (440.0, 0.12, 0.12, 1),
+            (ABAFADO, 246.94, 0.0, 0.8),
+            (ABAFADO, 369.99, 0.07, 0.9),
+            (ABAFADO, 493.88, 0.14, 1.0),
         ],
         Retorno::EntrouNaChamada => &[
-            (523.25, 0.0, 0.09, 0),
-            (659.25, 0.09, 0.09, 0),
-            (783.99, 0.18, 0.16, 0),
+            (GRAVE, 146.83, 0.0, 0.35),
+            (MADEIRA, 587.33, 0.0, 0.8),
+            (MADEIRA, 739.99, 0.08, 0.8),
+            (MADEIRA, 1174.66, 0.16, 1.0),
         ],
         Retorno::SaiuDaChamada => &[
-            (783.99, 0.0, 0.09, 0),
-            (659.25, 0.09, 0.09, 0),
-            (523.25, 0.18, 0.16, 0),
+            (MADEIRA, 880.0, 0.0, 0.8),
+            (MADEIRA, 587.33, 0.09, 0.8),
+            (MADEIRA, 440.0, 0.18, 0.9),
+            (GRAVE, 146.83, 0.18, 0.3),
         ],
-        // Tela: varredura brilhante (quadrada suave) para começar e parar.
         Retorno::TelaIniciada => &[
-            (392.0, 0.0, 0.08, 2),
-            (587.33, 0.08, 0.08, 2),
-            (880.0, 0.16, 0.14, 2),
+            (MADEIRA, 440.0, 0.0, 0.7),
+            (MADEIRA, 659.25, 0.07, 0.8),
+            (MADEIRA, 880.0, 0.14, 0.9),
+            (VIDRO, 1318.51, 0.21, 0.6),
         ],
         Retorno::TelaParada => &[
-            (880.0, 0.0, 0.08, 2),
-            (587.33, 0.08, 0.08, 2),
-            (392.0, 0.16, 0.14, 2),
+            (MADEIRA, 880.0, 0.0, 0.8),
+            (MADEIRA, 659.25, 0.07, 0.8),
+            (MADEIRA, 440.0, 0.14, 0.9),
         ],
-        // Outros: sinos (seno agudo), bem diferentes dos de cima.
-        Retorno::OutroTransmite => &[(1046.5, 0.0, 0.12, 0), (1318.5, 0.12, 0.20, 0)],
-        Retorno::OutroFechouTransmissao => &[(1318.5, 0.0, 0.12, 0), (1046.5, 0.12, 0.20, 0)],
-        Retorno::AlguemAssiste => &[(1174.7, 0.0, 0.07, 0), (1568.0, 0.07, 0.07, 0)],
-        Retorno::AlguemParouDeAssistir => &[(1568.0, 0.0, 0.07, 0), (1174.7, 0.07, 0.07, 0)],
-        // Chegada e saída de outra pessoa da chamada: pulso grave único.
-        Retorno::OutroEntrou => &[(587.33, 0.0, 0.08, 1), (880.0, 0.08, 0.12, 1)],
-        Retorno::OutroSaiu => &[(880.0, 0.0, 0.08, 1), (587.33, 0.08, 0.12, 1)],
+        Retorno::OutroTransmite => &[
+            (VIDRO, 880.0, 0.0, 0.8),
+            (VIDRO, 1108.73, 0.09, 0.8),
+            (VIDRO, 1318.51, 0.18, 1.0),
+        ],
+        Retorno::OutroFechouTransmissao => &[(VIDRO, 1318.51, 0.0, 0.8), (VIDRO, 880.0, 0.11, 0.9)],
+        Retorno::AlguemAssiste => &[(VIDRO, 1174.66, 0.0, 0.7), (VIDRO, 1760.0, 0.06, 0.8)],
+        Retorno::AlguemParouDeAssistir => &[(VIDRO, 1760.0, 0.0, 0.6), (VIDRO, 1174.66, 0.06, 0.8)],
+        Retorno::OutroEntrou => &[(MADEIRA, 587.33, 0.0, 0.8), (VIDRO, 880.0, 0.09, 0.9)],
+        Retorno::OutroSaiu => &[(MADEIRA, 880.0, 0.0, 0.7), (MADEIRA, 587.33, 0.09, 0.9)],
+        Retorno::Mensagem => &[(VIDRO, 1174.66, 0.0, 0.8), (VIDRO, 1567.98, 0.07, 0.7)],
+        Retorno::XadrezLance => &[(ABAFADO, 207.65, 0.0, 1.0), (ABAFADO, 622.25, 0.0, 0.3)],
+        Retorno::XadrezCaptura => &[
+            (ABAFADO, 311.13, 0.0, 0.9),
+            (ABAFADO, 932.33, 0.0, 0.35),
+            (ABAFADO, 174.61, 0.045, 1.0),
+        ],
+        Retorno::XadrezXeque => &[
+            (ABAFADO, 207.65, 0.0, 1.0),
+            (MADEIRA, 880.0, 0.05, 0.6),
+            (MADEIRA, 1174.66, 0.12, 0.6),
+        ],
+        Retorno::XadrezFim => &[
+            (ABAFADO, 207.65, 0.0, 0.8),
+            (MADEIRA, 523.25, 0.14, 0.7),
+            (MADEIRA, 659.25, 0.24, 0.7),
+            (MADEIRA, 783.99, 0.34, 0.8),
+            (GRAVE, 130.81, 0.34, 0.35),
+        ],
+        Retorno::XadrezBrilhante => &[
+            (ABAFADO, 207.65, 0.0, 1.0),
+            (VIDRO, 1046.5, 0.16, 0.6),
+            (VIDRO, 1318.51, 0.23, 0.6),
+            (VIDRO, 1567.98, 0.30, 0.65),
+            (VIDRO, 2093.0, 0.37, 0.7),
+        ],
     }
 }
 
 pub fn sintetiza_retorno(r: Retorno) -> Vec<u8> {
-    let taxa = TAXA_AMOSTRAGEM as f32;
-    let notas = notas_do_retorno(r);
-    let fim = notas.iter().map(|n| n.1 + n.2).fold(0.0_f32, f32::max) + 0.05;
-    let mut amostras = vec![0.0_f32; (fim * taxa) as usize];
-    for &(freq, inicio, dur, onda) in notas {
-        let i0 = (inicio * taxa) as usize;
-        let n = (dur * taxa) as usize;
-        for k in 0..n {
-            let t = k as f32 / taxa;
-            let fase = (t * freq).fract();
-            let v = match onda {
-                0 => (2.0 * PI * fase).sin(),
-                1 => 4.0 * (fase - 0.5).abs() - 1.0,
-                _ => (2.0 * PI * fase).sin().signum() * 0.5 + (2.0 * PI * fase).sin() * 0.5,
-            };
-            let ataque = (t / 0.005).min(1.0);
-            let queda = (1.0 - t / dur).clamp(0.0, 1.0);
-            if let Some(a) = amostras.get_mut(i0 + k) {
-                *a += v * 0.5 * ataque * queda;
-            }
-        }
+    let mut m = Mesa::nova(1.1);
+    for &(timbre, freq, inicio, forca) in notas_do_retorno(r) {
+        m.nota(timbre, freq, inicio, forca, 0.0);
     }
-    gera_wav(&amostras, TAXA_AMOSTRAGEM)
+    m.sala(0.16);
+    m.wav(0.5)
 }
 
 /// Estado da minha chamada, para decidir qual retorno tocar numa mudança.
@@ -601,15 +724,100 @@ pub fn toca_som(id: &str, volume: u8) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn toque_sintetizado_e_um_wav_valido_de_2s() {
-        let w = sintetiza_toque();
+    fn wav_de(amostras: [i16; 3]) -> Vec<u8> {
+        let mut w = vec![0; 44];
+        w.extend(amostras.iter().flat_map(|a| a.to_le_bytes()));
+        w
+    }
+
+    /// Length in the header matches the data, and it is neither silent nor clipped.
+    fn confere(w: &[u8]) {
         assert_eq!(&w[0..4], b"RIFF");
-        assert_eq!(&w[8..12], b"WAVE");
-        // 44 bytes de cabeçalho + 2,2s * 44100 * 2 bytes
-        assert_eq!(w.len(), 44 + (2.2_f32 * 44100.0) as usize * 2);
-        // Não é silêncio.
-        assert!(w[44..].iter().any(|&b| b != 0));
+        assert_eq!(&w[36..40], b"data");
+        let dados = u32::from_le_bytes(w[40..44].try_into().unwrap()) as usize;
+        assert_eq!(dados, w.len() - 44);
+        let pico = w[44..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i32::from(i16::from_le_bytes(*c)).abs())
+            .max();
+        assert!((8000..21000).contains(&pico.unwrap()), "pico {pico:?}");
+    }
+
+    #[test]
+    fn os_dois_toques_sao_wavs_validos_e_diferentes() {
+        let (a, b) = (
+            sintetiza_toque(Toque::Recebendo, Melodia::default()),
+            sintetiza_toque(Toque::Chamando, Melodia::default()),
+        );
+        confere(&a);
+        confere(&b);
+        assert_ne!(a, b);
+        for m in Melodia::TODAS {
+            let w = sintetiza_toque(Toque::Recebendo, m);
+            confere(&w);
+            // The lap ends in near silence, so the loop has no click.
+            let fim = w[w.len() - 400..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|x| i16::from_le_bytes(*x).unsigned_abs())
+                .max();
+            assert!(fim < Some(200), "{m}: {fim:?}");
+        }
+    }
+
+    /// Writes every sound to `$SONS_EM`, to listen to or measure them.
+    #[test]
+    #[ignore]
+    fn grava_todos() {
+        let pasta = std::path::PathBuf::from(std::env::var("SONS_EM").unwrap());
+        let grava = |nome: &str, w: Vec<u8>| std::fs::write(pasta.join(nome), w).unwrap();
+        for m in Melodia::TODAS {
+            let w = sintetiza_toque(Toque::Recebendo, m);
+            grava(&format!("toque-{m:?}.wav").to_lowercase(), w);
+        }
+        grava(
+            "toque-chamando.wav",
+            sintetiza_toque(Toque::Chamando, Melodia::default()),
+        );
+        for (id, _) in SONS {
+            grava(&format!("sb-{id}.wav"), sintetiza_som(id).unwrap());
+        }
+        use Retorno::*;
+        for r in [
+            MicMudo,
+            MicAberto,
+            FoneDesligado,
+            FoneLigado,
+            EntrouNaChamada,
+            SaiuDaChamada,
+            TelaIniciada,
+            TelaParada,
+            OutroTransmite,
+            OutroEntrou,
+            OutroSaiu,
+            AlguemAssiste,
+            Mensagem,
+            XadrezBrilhante,
+        ] {
+            grava(&format!("r-{r:?}.wav"), sintetiza_retorno(r));
+        }
+    }
+
+    /// Answering has to silence the ring right away, not at the end of the lap.
+    #[test]
+    #[ignore]
+    fn largar_o_toque_corta_o_som() {
+        let t = ToqueSonoro::inicia(Toque::Recebendo, Melodia::default(), 1, false);
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        assert!(t.tocador.lock().unwrap().is_some());
+        let inicio = std::time::Instant::now();
+        let tocador = t.tocador.clone();
+        drop(t);
+        assert!(inicio.elapsed().as_millis() < 100);
+        assert!(tocador.lock().unwrap().is_none());
     }
 
     #[test]
@@ -627,7 +835,7 @@ mod tests {
 
     #[test]
     fn volume_escala_as_amostras_e_zero_silencia() {
-        let mut w = gera_wav(&[0.5, -0.5, 1.0], 44100);
+        let mut w = wav_de([16383, -16383, 32767]);
         let original = w.clone();
         aplica_volume(&mut w, 0);
         assert!(w[44..].iter().all(|&b| b == 0));
@@ -661,6 +869,8 @@ mod tests {
             AlguemParouDeAssistir,
             OutroEntrou,
             OutroSaiu,
+            Mensagem,
+            XadrezBrilhante,
         ];
         let wavs: Vec<_> = todos.iter().map(|r| sintetiza_retorno(*r)).collect();
         for (i, w) in wavs.iter().enumerate() {
@@ -719,6 +929,8 @@ mod tests {
             surdo: false,
             apresentando,
             com_camera: false,
+            no_wordle: false,
+            no_xadrez: false,
             conexao: None,
             volume: 1.0,
             volume_tela: 1.0,

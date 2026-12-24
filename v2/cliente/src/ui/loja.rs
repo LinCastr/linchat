@@ -5,9 +5,9 @@
 
 use std::collections::HashSet;
 
+use crate::ui::fluido::{button, scrollable};
 use iced::widget::{
-    Space, button, checkbox, column, container, image, mouse_area, pick_list, row, scrollable,
-    space, stack, svg, text, text_input,
+    Space, checkbox, column, container, image, mouse_area, pick_list, row, space, stack, svg, text,
 };
 use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Padding, Size};
 
@@ -49,6 +49,8 @@ pub struct EstadoLoja {
     pub sem_filtros: bool,
     pub hover: Option<String>,
     pub detalhe: Option<String>,
+    /// The catalog did not come.
+    pub falhou: bool,
 }
 
 impl EstadoLoja {
@@ -117,7 +119,7 @@ pub fn aplica(e: &mut EstadoLoja, m: LojaMsg) {
     }
 }
 
-fn normaliza(s: &str) -> String {
+pub fn normaliza(s: &str) -> String {
     s.to_lowercase()
         .chars()
         .map(|c| match c {
@@ -229,35 +231,36 @@ fn img_item<'a>(item: &Item, anda: bool, fit: ContentFit) -> Option<Element<'a, 
 /// Um quadro de animação; na transição, o próximo entra por cima aos poucos
 /// (os arquivos são de 12 fps: assim a animação não parece travar).
 pub fn img_q<'a>(q: cosmeticos::Quadro, w: Length, h: Length, fit: ContentFit) -> Element<'a, Msg> {
-    img_q_opaca(q, w, h, fit, 1.0)
-}
-
-/// [`img_q`] com a opacidade de tudo multiplicada por `op`.
-fn img_q_opaca<'a>(
-    q: cosmeticos::Quadro,
-    w: Length,
-    h: Length,
-    fit: ContentFit,
-    op: f32,
-) -> Element<'a, Msg> {
     match q.proximo {
-        None => image(q.atual)
-            .width(w)
-            .height(h)
-            .content_fit(fit)
-            .opacity(op)
-            .into(),
+        None => image(q.atual).width(w).height(h).content_fit(fit).into(),
         Some((prox, f)) => stack![
             image(q.atual)
                 .width(w)
                 .height(h)
                 .content_fit(fit)
-                .opacity(op * (1.0 - f)),
-            image(prox)
-                .width(w)
-                .height(h)
-                .content_fit(fit)
-                .opacity(op * f),
+                .opacity(1.0 - f),
+            image(prox).width(w).height(h).content_fit(fit).opacity(f),
+        ]
+        .into(),
+    }
+}
+
+/// Nameplate image. It has no transparent parts, so the crossfade keeps the
+/// total opacity constant (fading one out and the other in made it blink).
+fn img_placa<'a>(q: cosmeticos::Quadro, op: f32, raio: iced::border::Radius) -> Element<'a, Msg> {
+    let img = |h, op| {
+        image(h)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .content_fit(ContentFit::Cover)
+            .border_radius(raio)
+            .opacity(op)
+    };
+    match q.proximo {
+        None => img(q.atual, op).into(),
+        Some((prox, f)) => stack![
+            img(q.atual, op * (1.0 - f) / (1.0 - op * f).max(0.001)),
+            img(prox, op * f)
         ]
         .into(),
     }
@@ -366,7 +369,7 @@ pub fn fundo_do_cartao(escolha: &Escolha) -> Background {
                 .add_stop(0.0, a)
                 .add_stop(1.0, b),
         )),
-        None => Background::Color(c.lateral),
+        None => Background::Color(c.elevado),
     }
 }
 
@@ -458,9 +461,8 @@ pub fn mini_cartao<'a>(
         .style(move |_| container::Style {
             background: Some(fundo),
             border: Border {
-                color: c.borda,
-                width: 1.0,
                 radius: tema::RAIO_GRANDE.into(),
+                ..Default::default()
             },
             ..Default::default()
         })
@@ -516,7 +518,7 @@ fn previa_do_item<'a>(eu: &Eu<'_>, item: &Item, anda: bool, lado: f32) -> Elemen
         )
         .center_x(Length::Fill)
         .into(),
-        Tipo::Efeito => container(mini_cartao(eu, &escolha, lado * 0.62, lado * 0.92, anda))
+        Tipo::Efeito => container(mini_cartao(eu, &escolha, lado * 0.5, lado * 0.74, anda))
             .center(Length::Fill)
             .into(),
     }
@@ -535,7 +537,7 @@ fn cartao<'a>(
     let lado = largura - 24.0;
     let selo: Element<'a, Msg> = if em_uso {
         container(
-            text("EM USO")
+            text("Em uso")
                 .size(10)
                 .font(negrito())
                 .color(c.sobre_destaque),
@@ -572,7 +574,9 @@ fn cartao<'a>(
             left: 14.0,
             right: 14.0,
             bottom: 14.0,
-        }),
+        })
+        // Same height with one or two lines of name: the rows stay even.
+        .height(76),
     ];
     let id = item.id.clone();
     let b = button(corpo)
@@ -582,17 +586,16 @@ fn cartao<'a>(
         .style(move |_, st| {
             let sobre = matches!(st, button::Status::Hovered | button::Status::Pressed);
             button::Style {
-                background: Some(Background::Color(if sobre { c.elevado } else { c.lateral })),
+                background: Some(Background::Color(if sobre {
+                    // Between the two: the preview card is `elevado` too.
+                    tema::mistura(c.lateral, c.elevado, 0.5)
+                } else {
+                    c.lateral
+                })),
                 text_color: c.texto,
                 border: Border {
-                    color: if em_uso {
-                        c.destaque
-                    } else if sobre {
-                        tema::mistura(c.borda, c.texto, 0.25)
-                    } else {
-                        c.borda
-                    },
-                    width: 1.0,
+                    color: c.destaque,
+                    width: if em_uso { 2.0 } else { 0.0 },
                     radius: tema::RAIO_GRANDE.into(),
                 },
                 ..Default::default()
@@ -645,6 +648,7 @@ fn filtros<'a>(e: &EstadoLoja, itens: &[Item]) -> Element<'a, Msg> {
     for t in Tipo::TODOS {
         tipos = tipos.push(
             checkbox(e.tipos.contains(&t))
+                .style(tema::caixa_de_marcar)
                 .label(t.rotulo())
                 .size(18)
                 .text_size(14)
@@ -710,11 +714,16 @@ fn filtros<'a>(e: &EstadoLoja, itens: &[Item]) -> Element<'a, Msg> {
             })),
         ));
     }
-    let limpar = button(text("Limpar todos os filtros").size(14).center())
-        .width(Length::Fill)
-        .padding([10, 12])
-        .style(tema::botao_secundario)
-        .on_press(Msg::Loja(LojaMsg::Limpa));
+    let limpar = button(
+        text("Limpar todos os filtros")
+            .size(14)
+            .width(Length::Fill)
+            .center(),
+    )
+    .width(Length::Fill)
+    .padding([10, 12])
+    .style(tema::botao_secundario)
+    .on_press(Msg::Loja(LojaMsg::Limpa));
     container(
         scrollable(
             column![
@@ -743,9 +752,8 @@ fn filtros<'a>(e: &EstadoLoja, itens: &[Item]) -> Element<'a, Msg> {
     .style(move |_| container::Style {
         background: Some(Background::Color(c.lateral)),
         border: Border {
-            color: c.borda,
-            width: 1.0,
-            radius: 0.0.into(),
+            radius: iced::border::bottom_right(tema::RAIO_GRANDE + 4.0),
+            ..Default::default()
         },
         ..Default::default()
     })
@@ -786,10 +794,7 @@ fn detalhe<'a>(eu: &Eu<'_>, item: &Item) -> Element<'a, Msg> {
             .into()
     };
     let lado = column![
-        text(tipo.singular().to_uppercase())
-            .size(11)
-            .font(negrito())
-            .style(fraco),
+        text(tipo.singular()).size(11).font(negrito()).style(fraco),
         text(nome_curto(&item.nome)).size(22).font(negrito()),
         text(item.categoria.clone()).size(13).color(c.destaque),
         text(if item.descricao.is_empty() {
@@ -800,7 +805,7 @@ fn detalhe<'a>(eu: &Eu<'_>, item: &Item) -> Element<'a, Msg> {
         .size(13)
         .style(fraco),
         space().height(Length::Fill),
-        text("Grátis para todo mundo no Lincast.")
+        text("Grátis para todo mundo no Linchat.")
             .size(12)
             .style(fraco),
         acao,
@@ -819,9 +824,8 @@ fn detalhe<'a>(eu: &Eu<'_>, item: &Item) -> Element<'a, Msg> {
             background: Some(Background::Color(c.fundo)),
             text_color: Some(c.texto),
             border: Border {
-                color: c.borda,
-                width: 1.0,
                 radius: (tema::RAIO_GRANDE + 4.0).into(),
+                ..Default::default()
             },
             shadow: iced::Shadow {
                 color: Color::from_rgba(0.0, 0.0, 0.0, 0.5),
@@ -862,13 +866,13 @@ pub fn tela<'a>(e: &EstadoLoja, eu: &Eu<'_>, janela: Size) -> Element<'a, Msg> {
         text("Cosméticos").size(18).font(negrito()),
         text("Tudo grátis").size(12).color(c.sucesso),
         space().width(Length::Fill),
-        container(
-            text_input("Buscar no catálogo", &e.busca)
-                .on_input(|s| Msg::Loja(LojaMsg::Busca(s)))
-                .padding([8, 12])
-                .size(14)
-                .style(tema::campo_busca)
-        )
+        container(crate::ui::efeitos::campo_de_busca(
+            "busca-loja",
+            "Buscar no catálogo",
+            &e.busca,
+            |s| Msg::Loja(LojaMsg::Busca(s)),
+            None,
+        ))
         .width(280),
         button(
             svg(icones::fechar())
@@ -922,7 +926,25 @@ pub fn tela<'a>(e: &EstadoLoja, eu: &Eu<'_>, janela: Size) -> Element<'a, Msg> {
     .align_y(Alignment::Center);
 
     let mut grade = column![].spacing(18);
-    if todos.is_empty() {
+    if todos.is_empty() && e.falhou {
+        grade = grade.push(
+            container(
+                column![
+                    text("Não deu para carregar o catálogo.")
+                        .size(14)
+                        .style(fraco),
+                    button(text("Tentar de novo").size(14))
+                        .padding([8, 16])
+                        .style(tema::botao_secundario)
+                        .on_press(Msg::AbreLoja(None)),
+                ]
+                .spacing(12)
+                .align_x(Alignment::Center),
+            )
+            .padding(40)
+            .center_x(Length::Fill),
+        );
+    } else if todos.is_empty() {
         grade = grade.push(
             container(text("Carregando o catálogo…").size(14).style(fraco))
                 .padding(40)
@@ -957,10 +979,7 @@ pub fn tela<'a>(e: &EstadoLoja, eu: &Eu<'_>, janela: Size) -> Element<'a, Msg> {
     }
     let separador = container(space().height(1))
         .width(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(c.destaque)),
-            ..Default::default()
-        });
+        .style(tema::divisoria);
     let janela_el = container(column![topo, separador, meio.height(Length::Fill)])
         .width(largura)
         .height(altura)
@@ -969,9 +988,8 @@ pub fn tela<'a>(e: &EstadoLoja, eu: &Eu<'_>, janela: Size) -> Element<'a, Msg> {
             background: Some(Background::Color(c.fundo)),
             text_color: Some(c.texto),
             border: Border {
-                color: c.borda,
-                width: 1.0,
                 radius: (tema::RAIO_GRANDE + 4.0).into(),
+                ..Default::default()
             },
             ..Default::default()
         });
@@ -994,7 +1012,7 @@ pub fn secao_editor<'a>(uid: &str, nome: &str) -> Element<'a, Msg> {
     let ladrilho = |rotulo: &'static str, miolo: Element<'a, Msg>, msg: Msg| -> Element<'a, Msg> {
         button(
             column![
-                container(miolo).center(Length::Fill).height(84),
+                container(miolo).center(Length::Fill).height(72),
                 text(rotulo)
                     .size(12)
                     .style(fraco)
@@ -1003,19 +1021,15 @@ pub fn secao_editor<'a>(uid: &str, nome: &str) -> Element<'a, Msg> {
             ]
             .spacing(6),
         )
-        .width(128)
+        .width(100)
         .padding(8)
         .on_press(msg)
         .style(move |_, st| {
             let sobre = matches!(st, button::Status::Hovered);
             button::Style {
-                background: Some(Background::Color(if sobre { c.elevado } else { c.lateral })),
+                background: Some(Background::Color(if sobre { c.forte } else { c.elevado })),
                 text_color: c.texto,
-                border: Border {
-                    color: if sobre { c.destaque } else { c.borda },
-                    width: 1.0,
-                    radius: tema::RAIO_GRANDE.into(),
-                },
+                border: iced::border::rounded(tema::RAIO_GRANDE),
                 ..Default::default()
             }
         })
@@ -1051,8 +1065,7 @@ pub fn secao_editor<'a>(uid: &str, nome: &str) -> Element<'a, Msg> {
     ));
     column![
         row![
-            text("Personalização").size(16).font(negrito()),
-            text("tudo grátis").size(12).color(c.sucesso),
+            text("Personalização").size(14).font(negrito()),
             space().width(Length::Fill),
             button(
                 row![
@@ -1089,18 +1102,27 @@ pub fn com_efeito<'a>(conteudo: Element<'a, Msg>, escolha: &Escolha) -> Element<
     stack(camadas).into()
 }
 
+/// Nameplate opacity in lists: faded for who is offline, until the mouse is over.
+pub fn forca_da_placa(offline: bool, id_hover: &str) -> f32 {
+    if offline && crate::anim::dentro_desde(id_hover).is_none() {
+        0.3
+    } else {
+        1.0
+    }
+}
+
 /// Linha (de membro, de conversa) com a placa de identificação da pessoa ao
 /// fundo, como no Discord. A placa anda com o mouse em cima (`anda`). Sem
 /// placa, devolve a linha como veio.
 /// Placa ao fundo de uma linha. `hover`: desde quando o mouse está em cima
-/// (a animação começa do primeiro quadro). `offline`: placa apagada, como no
-/// Discord, até passar o mouse.
+/// (a animação começa do primeiro quadro). `forca`: opacidade da placa.
 pub fn com_placa<'a>(
     linha: Element<'a, Msg>,
     uid: &str,
     hover: Option<std::time::Instant>,
-    offline: bool,
+    forca: f32,
     fundo: Color,
+    raio: iced::border::Radius,
 ) -> Element<'a, Msg> {
     let Some(p) = cosmeticos::de(uid).placa.clone() else {
         return linha;
@@ -1108,7 +1130,6 @@ pub fn com_placa<'a>(
     let Some(q) = cosmeticos::quadro_desde(&p.arquivo, hover) else {
         return linha;
     };
-    let op = if offline && hover.is_none() { 0.3 } else { 1.0 };
     // Véu da cor do painel à esquerda: o nome continua legível.
     let veu = container(space())
         .width(Length::Fill)
@@ -1120,24 +1141,15 @@ pub fn com_placa<'a>(
                     .add_stop(0.55, Color { a: 0.25, ..fundo })
                     .add_stop(1.0, Color { a: 0.0, ..fundo }),
             ))),
+            border: iced::border::rounded(raio),
             ..Default::default()
         });
     // A linha é a base do `stack` (ela dá o tamanho); placa e véu por baixo.
-    container(stack![linha].push_under(veu).push_under(img_q_opaca(
-        q,
-        Length::Fill,
-        Length::Fill,
-        ContentFit::Cover,
-        op,
-    )))
-    .clip(true)
-    .style(|_| container::Style {
-        border: Border {
-            radius: tema::RAIO.into(),
-            ..Default::default()
-        },
-        ..Default::default()
-    })
+    container(
+        stack![linha]
+            .push_under(veu)
+            .push_under(img_placa(q, forca, raio)),
+    )
     .into()
 }
 

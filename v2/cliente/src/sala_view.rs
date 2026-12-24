@@ -3,8 +3,11 @@
 use super::*;
 use iced::widget::column;
 
-/// Coluna de conversas (252) + divisória (1): onde começa a área do chat.
-const LARGURA_COLUNA: f32 = 253.0;
+/// Where the chat area starts: the column of conversations and its border.
+const LARGURA_COLUNA: f32 = ui::coluna::LARGURA + 1.0;
+
+/// The chat and the height it takes below the stage.
+type Chat<'a> = (Element<'a, Msg>, Length);
 
 impl SalaAberta {
     /// O conteúdo de um painel flutuante (e se ele fica no topo, legado).
@@ -21,12 +24,8 @@ impl SalaAberta {
             PainelFlutuante::Emoji => (
                 ui::seletor::seletor(
                     ui::seletor::AbaSeletor::Emoji,
-                    &self.busca_gif,
-                    self.buscando_gif,
-                    self.erro_gif.as_deref(),
-                    &self.resultados_gif,
-                    &self.previas_gif,
-                    &self.busca_emoji,
+                    &self.seletor,
+                    self.gif_ativo,
                 ),
                 false,
             ),
@@ -37,15 +36,7 @@ impl SalaAberta {
                 false,
             ),
             PainelFlutuante::Gif => (
-                ui::seletor::seletor(
-                    ui::seletor::AbaSeletor::Gif,
-                    &self.busca_gif,
-                    self.buscando_gif,
-                    self.erro_gif.as_deref(),
-                    &self.resultados_gif,
-                    &self.previas_gif,
-                    &self.busca_emoji,
-                ),
+                ui::seletor::seletor(ui::seletor::AbaSeletor::Gif, &self.seletor, self.gif_ativo),
                 false,
             ),
             PainelFlutuante::Atividades => (
@@ -53,41 +44,153 @@ impl SalaAberta {
                 true,
             ),
             PainelFlutuante::MaisPalco => (ui::palco::menu_mais_palco(), true),
+            PainelFlutuante::Tela => (ui::tela::menu_da_transmissao(), true),
+            // On the bar: `popup_da_barra`.
+            PainelFlutuante::Fixadas | PainelFlutuante::Busca | PainelFlutuante::Ordenar => {
+                (space().into(), true)
+            }
         }
+    }
+
+    fn contexto<'a>(
+        &'a self,
+        info: Option<&ui::conversa::InfoConversa<'a>>,
+    ) -> ui::achados::Contexto<'a> {
+        ui::achados::Contexto {
+            membros: info.map_or(&[], |i| &i.conversa.membros),
+            imagens: &self.imagens,
+        }
+    }
+
+    /// Popups that open downwards from the bar on top.
+    fn popup_da_barra<'a>(
+        &'a self,
+        p: PainelFlutuante,
+        info: Option<&ui::conversa::InfoConversa<'a>>,
+        estreita: bool,
+    ) -> Element<'a, Msg> {
+        use ui::conversa::{ALTURA_DA_BARRA, largura_da_busca};
+        let ctx = self.contexto(info);
+        // The bar stays free: the field is used with its popup open.
+        let livre = if p == PainelFlutuante::Busca {
+            ALTURA_DA_BARRA
+        } else {
+            0.0
+        };
+        let fora = container(
+            iced::widget::mouse_area(container(space()).width(Length::Fill).height(Length::Fill))
+                .on_press(Msg::FechaPainel),
+        )
+        .padding(iced::Padding::ZERO.top(livre));
+        let y = self.painel_ancora.y;
+        let popup = iced::widget::responsive(move |tam| {
+            let topo = ALTURA_DA_BARRA + 4.0;
+            let (conteudo, topo, direita) = match p {
+                PainelFlutuante::Fixadas => (
+                    ui::achados::popup_fixadas(
+                        self.historico.fixadas.as_deref(),
+                        ctx,
+                        tam.height - topo - 16.0,
+                    ),
+                    topo,
+                    // Its right side ends at the pin.
+                    16.0 + largura_da_busca(estreita) + 2.0 * 36.0 + 4.0,
+                ),
+                PainelFlutuante::Ordenar => (
+                    ui::achados::popup_ordenar(
+                        self.historico
+                            .achadas
+                            .as_ref()
+                            .is_some_and(|a| a.antigas_primeiro),
+                    ),
+                    y + 22.0,
+                    16.0,
+                ),
+                _ => (
+                    ui::achados::popup_da_busca(&self.busca_chat, ctx.membros),
+                    topo,
+                    16.0,
+                ),
+            };
+            container(iced::widget::opaque(ui::efeitos::entrada_de(
+                "seletor",
+                conteudo,
+                (1.0, 0.0),
+            )))
+            .width(Length::Fill)
+            .align_x(Alignment::End)
+            .padding(iced::Padding::ZERO.top(topo).right(direita))
+            .into()
+        });
+        iced::widget::stack![fora, popup].into()
     }
 
     /// Painel flutuante: desenhado por cima de tudo (nunca empurra o chat) com
     /// uma camada transparente atrás que fecha ao clicar fora.
-    fn camada_painel<'a>(&'a self, p: PainelFlutuante, largura_coluna: f32) -> Element<'a, Msg> {
+    fn camada_painel<'a>(
+        &'a self,
+        p: PainelFlutuante,
+        largura_coluna: f32,
+        painel: f32,
+    ) -> Element<'a, Msg> {
         let fora =
             iced::widget::mouse_area(container(space()).width(Length::Fill).height(Length::Fill))
                 .on_press(Msg::FechaPainel);
         let (conteudo, no_topo) = self.conteudo_do_painel(p);
-        let conteudo = iced::widget::opaque(ui::efeitos::entrada("seletor", conteudo));
+        // Cresce a partir do botão que o abriu.
+        let canto = match p {
+            PainelFlutuante::Emoji | PainelFlutuante::Gif => (1.0, 1.0),
+            _ => (0.0, 1.0),
+        };
+        let conteudo = iced::widget::opaque(ui::efeitos::entrada_de("seletor", conteudo, canto));
         let ancorado = matches!(
             p,
             PainelFlutuante::Atividades
                 | PainelFlutuante::MaisPalco
+                | PainelFlutuante::Tela
                 | PainelFlutuante::Sons
                 | PainelFlutuante::ReacoesTela
                 | PainelFlutuante::Sussurro
         );
         let _ = no_topo;
+        // A menu is centered on its button; the wide ones start left of it.
+        let (recuo, largura) = match p {
+            PainelFlutuante::Atividades | PainelFlutuante::MaisPalco | PainelFlutuante::Tela => (
+                ui::palco::LARGURA_DO_MENU / 2.0,
+                ui::palco::LARGURA_DO_MENU + 8.0,
+            ),
+            _ => (190.0, 470.0),
+        };
         let (ax, ay) = (self.painel_ancora.x, self.painel_ancora.y);
         let posicionado: Element<'a, Msg> = if ancorado {
             // Popup acima do botão clicado (como no Discord), sem sair da janela.
             iced::widget::responsive(move |tam| {
-                container(iced::widget::opaque(ui::efeitos::entrada(
+                // The soundboard is tall: with a short stage it opens downwards.
+                let abaixo = p == PainelFlutuante::Sons && ay < ui::soundboard::ALTURA + 34.0;
+                container(iced::widget::opaque(ui::efeitos::entrada_de(
                     "seletor",
                     self.conteudo_do_painel(p).0,
+                    (0.5, if abaixo { 0.0 } else { 1.0 }),
                 )))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .align_x(Alignment::Start)
-                .align_y(Alignment::End)
+                .align_y(if abaixo {
+                    Alignment::Start
+                } else {
+                    Alignment::End
+                })
                 .padding(iced::Padding {
-                    bottom: (tam.height - ay + 14.0).clamp(8.0, tam.height),
-                    left: (ax - 190.0).clamp(8.0, (tam.width - 400.0).max(8.0)),
+                    top: if abaixo { ay + 34.0 } else { 0.0 },
+                    bottom: if abaixo {
+                        0.0
+                    } else {
+                        (tam.height - ay + 34.0).clamp(8.0, tam.height)
+                    },
+                    left: (ax - recuo).clamp(
+                        largura_coluna + 12.0,
+                        (tam.width - largura).max(largura_coluna + 12.0),
+                    ),
                     ..Default::default()
                 })
                 .into()
@@ -103,11 +206,7 @@ impl SalaAberta {
                 .align_y(Alignment::End)
                 .padding(iced::Padding {
                     bottom: 68.0,
-                    right: if self.painel_direito_aberto {
-                        248.0 + 17.0
-                    } else {
-                        16.0
-                    },
+                    right: painel + 16.0,
                     ..Default::default()
                 })
                 .into()
@@ -132,25 +231,101 @@ impl SalaAberta {
         coluna: Element<'a, Msg>,
         info: Option<&ui::conversa::InfoConversa<'a>>,
         avisos: &'a avisos::EstadoAvisos,
+        largura_janela: f32,
     ) -> Element<'a, Msg> {
-        let principal = container(self.coluna_principal(info, avisos))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(tema::painel_principal);
-        // Tela cheia exclusiva: só o vídeo, sem coluna nem barras.
-        if self.tela_cheia_exclusiva && self.video_em_tela_cheia.is_some() {
-            return principal.into();
-        }
-        let corpo: Element<'_, Msg> = match (self.painel_direito_aberto, info) {
-            (true, Some(i)) => row![
-                principal,
-                linha_vertical(),
-                ui::painel::painel_direito(i, avisos)
-            ]
-            .into(),
-            _ => principal.into(),
+        let estreita = info.is_some_and(|i| !ui::painel::cabe(i, largura_janela));
+        let painel_aberto = if estreita {
+            self.painel_direito_por_cima
+        } else {
+            self.painel_direito_aberto
         };
-        let direita = column![self.barra_superior(info), linha_horizontal(), corpo];
+        let (midia, chat) = self.coluna_principal(info, avisos);
+        // Tela cheia exclusiva: só o vídeo, sem coluna nem barras.
+        if self.tela_cheia_exclusiva
+            && self.video_em_tela_cheia.is_some()
+            && let Some(m) = midia
+        {
+            return container(m)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(tema::painel_principal)
+                .into();
+        }
+        let digitando: Vec<&str> = self
+            .pessoas
+            .iter()
+            .filter(|p| self.digitando_remotos.contains_key(&p.id))
+            .filter_map(|p| p.uid.as_deref())
+            .collect();
+        // The stage takes the whole width; the members (or what a search found)
+        // only go beside the chat.
+        let painel = match &self.historico.achadas {
+            Some(_) => ui::achados::LARGURA,
+            None => info.map_or(0.0, |i| ui::painel::largura(i, painel_aberto)),
+        };
+        let embaixo = chat.map(|(chat, altura)| {
+            let chat = container(ui::efeitos::troca("conversa", chat))
+                .clip(true)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(tema::painel_principal);
+            match (&self.historico.achadas, info) {
+                (Some(a), _) => row![
+                    chat,
+                    linha_vertical(),
+                    ui::achados::resultados(a, &self.titulo, self.contexto(info)),
+                ],
+                (_, Some(i)) if painel > 1.0 => {
+                    // Sideways scrollable without a bar: the panel keeps its
+                    // width and is cut, instead of being squeezed as it closes.
+                    let lado = scrollable(ui::painel::painel_direito(i, avisos, &digitando))
+                        .direction(iced::widget::scrollable::Direction::Horizontal(
+                            iced::widget::scrollable::Scrollbar::hidden(),
+                        ))
+                        .width(painel);
+                    if estreita {
+                        let lado =
+                            container(iced::widget::opaque(lado)).style(|_| container::Style {
+                                shadow: iced::Shadow {
+                                    color: iced::Color::from_rgba(0.0, 0.0, 0.0, 0.5),
+                                    offset: iced::Vector::new(-4.0, 0.0),
+                                    blur_radius: 16.0,
+                                },
+                                ..Default::default()
+                            });
+                        row![iced::widget::stack![
+                            chat,
+                            container(lado).align_right(Length::Fill),
+                        ]]
+                    } else {
+                        row![chat, linha_vertical(), lado]
+                    }
+                }
+                _ => row![chat],
+            }
+            .height(altura)
+            .into()
+        });
+        let tem_palco = midia.is_some() && (self.na_chamada || self.jogo_no_palco().is_some());
+        let corpo = Column::new()
+            .extend(midia)
+            .extend(embaixo)
+            .width(Length::Fill)
+            .height(Length::Fill);
+        // In a call the bar on top is part of the (black) stage.
+        let no_palco = tem_palco && tema::luminancia(tema::cores().fundo) < 0.5;
+        let barra =
+            container(self.barra_superior(info, painel_aberto, estreita)).style(move |_| {
+                container::Style {
+                    background: no_palco.then(|| ui::palco::fundo().into()),
+                    ..Default::default()
+                }
+            });
+        let mut direita = column![barra];
+        if !no_palco {
+            direita = direita.push(linha_horizontal());
+        }
+        let direita = direita.push(corpo);
         let base: Element<'_, Msg> = row![coluna, linha_vertical(), direita].into();
 
         let largura_coluna = LARGURA_COLUNA;
@@ -185,7 +360,12 @@ impl SalaAberta {
         }
 
         if let Some(p) = self.painel {
-            camadas.push(self.camada_painel(p, largura_coluna));
+            camadas.push(match p {
+                PainelFlutuante::Fixadas | PainelFlutuante::Busca | PainelFlutuante::Ordenar => {
+                    self.popup_da_barra(p, info, estreita)
+                }
+                _ => self.camada_painel(p, largura_coluna, painel),
+            });
         }
 
         if self.quadro.aberto {
@@ -200,6 +380,15 @@ impl SalaAberta {
             camadas.push(backdrop);
         }
 
+        if self.xadrez_ajustes {
+            camadas.push(ui::efeitos::janela_fechavel(
+                "xadrez-ajustes",
+                ui::xadrez::janela_ajustes(),
+                0.65,
+                Msg::Xadrez(ui::xadrez::XadrezMsg::Ajustes(false)),
+            ));
+        }
+
         if self.criador_enquete.aberto {
             let modal_content =
                 ui::enquete::modal_criador_enquete(&self.criador_enquete).map(Msg::Enquete);
@@ -210,20 +399,93 @@ impl SalaAberta {
         iced::widget::stack(camadas).into()
     }
 
-    /// A área do jogo: três quintos da altura (ou tudo, se expandido).
-    fn area_do_wordle<'a>(
+    fn popup_de_sugestoes<'a>(
         &'a self,
-        w: &'a ui::wordle::EstadoUiWordle,
-        laterais: Vec<(&'a str, &'a str, Option<&'a str>)>,
-    ) -> Element<'a, Msg> {
-        let altura = if w.modo == ui::wordle::ModoWordle::Expandido {
-            Length::Fill
-        } else {
-            Length::FillPortion(3)
+        info: Option<&ui::conversa::InfoConversa<'a>>,
+        avisos: &'a avisos::EstadoAvisos,
+    ) -> Option<Element<'a, Msg>> {
+        let i = info.filter(|_| !self.sugestoes_fechadas)?;
+        let itens = ui::sugestoes::para(&self.rascunho, Some(i.conversa), i.meu_usuario);
+        let ultima = itens.len().checked_sub(1)?;
+        Some(ui::sugestoes::popup(
+            &itens,
+            self.sugestao.min(ultima),
+            avisos,
+        ))
+    }
+
+    /// The first person of the call with the Wordle open, by uid; the flag says
+    /// whether I am playing (mine only shows while minimized).
+    pub(crate) fn quem_joga(&self) -> Option<(Option<&str>, bool)> {
+        if !self.na_chamada {
+            return None;
+        }
+        let eu = self.wordle.is_some();
+        let outro = self
+            .pessoas
+            .iter()
+            .find(|p| p.no_wordle && !p.eu && !p.espectador);
+        let quem = match outro {
+            Some(p) => p,
+            None if eu => self.pessoas.iter().find(|p| p.eu)?,
+            None => return None,
         };
-        container(ui::wordle::tela_jogo(w, laterais))
+        Some((quem.uid.as_deref(), eu))
+    }
+
+    /// The game takes the stage; in a call the people go in a row underneath.
+    fn area_do_jogo<'a>(
+        &'a self,
+        modo: ui::wordle::ModoWordle,
+        membros: &'a [avisos::Membro],
+        pessoas: Vec<ui::palco::PessoaNoPalco<'a>>,
+    ) -> Element<'a, Msg> {
+        let eu = self.meu_uid.as_deref();
+        let xadrez = self
+            .xadrez
+            .as_ref()
+            .filter(|x| x.modo != ui::wordle::ModoWordle::Minimizado);
+        let mut col = Column::new();
+        if let Some(p) = &self.praca {
+            let plateia = self
+                .pessoas
+                .iter()
+                .filter(|p| p.no_xadrez || p.eu)
+                .filter_map(|p| membros.iter().find(|m| Some(&m.uid) == p.uid.as_ref()))
+                .collect();
+            col = col.push(ui::xadrez::tela_da_praca(
+                p,
+                ui::xadrez::Contexto {
+                    conversa: &self.entrada.sala,
+                    membros,
+                    meu_uid: eu,
+                    plateia,
+                },
+            ));
+        } else if let Some(x) = xadrez {
+            col = col.push(ui::xadrez::tela_jogo(x, membros, eu));
+        } else if let Some(w) = &self.wordle {
+            let grupo = w
+                .estado
+                .as_ref()
+                .and_then(|e| self.wordle_grupo.get(&e.dia));
+            col = col.push(ui::wordle::tela_jogo(w, grupo, eu));
+        }
+        if !pessoas.is_empty() {
+            let altura = if modo == ui::wordle::ModoWordle::Expandido {
+                112.0
+            } else {
+                72.0
+            };
+            col = col.push(container(ui::palco::fila(&pessoas, false, altura)).padding(8));
+        }
+        container(col)
             .width(Length::Fill)
-            .height(altura)
+            .height(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(iced::Background::Color(ui::palco::fundo())),
+                ..Default::default()
+            })
             .into()
     }
 
@@ -235,12 +497,11 @@ impl SalaAberta {
     ) -> Option<Element<'a, Msg>> {
         let i = info?;
         let conv = i.conversa;
-        // Wordle aberto (e não minimizado): ocupa o lugar do palco.
-        if let Some(w) = &self.wordle
-            && w.modo != ui::wordle::ModoWordle::Minimizado
+        // Jogo aberto (e não minimizado): ocupa o lugar do palco.
+        if let Some(modo) = self.jogo_no_palco()
             && !self.na_chamada
         {
-            return Some(self.area_do_wordle(w, Vec::new()));
+            return Some(self.area_do_jogo(modo, &conv.membros, Vec::new()));
         }
         let dentro = avisos.chamadas.get(&conv.id).cloned().unwrap_or_default();
         // Quem está fora vê só quem está dentro; os que estão tocando só
@@ -284,7 +545,12 @@ impl SalaAberta {
                 mudo: if sou_eu {
                     self.mudo
                 } else {
-                    conexao.is_some_and(|p| p.mudo || p.surdo)
+                    conexao.is_some_and(|p| p.mudo)
+                },
+                surdo: if sou_eu {
+                    self.surdo
+                } else {
+                    conexao.is_some_and(|p| p.surdo)
                 },
                 chamando,
                 com_camera: !chamando
@@ -297,40 +563,59 @@ impl SalaAberta {
                     }),
             });
         }
-        // Wordle durante a chamada: modo apresentação, com as pessoas ao lado.
-        if let Some(w) = &self.wordle
-            && w.modo != ui::wordle::ModoWordle::Minimizado
-            && self.na_chamada
-        {
-            let laterais = pessoas.iter().map(|p| (p.uid, p.nome, p.avatar)).collect();
-            return Some(self.area_do_wordle(w, laterais));
+        // Jogo durante a chamada: modo apresentação, com as pessoas embaixo.
+        if let Some(modo) = self.jogo_no_palco() {
+            return Some(self.area_do_jogo(modo, &conv.membros, pessoas));
         }
-        let est = ui::video::EstadoTransmissao {
-            tela_cheia: None,
-            assistindo: &self.assistindo,
-            ocultar_propria: self.previa_propria_oculta,
-            espectadores: self.espectadores_da_tela.len(),
-            controles_visiveis: true,
-        };
-        let em_foco = self
+        let atividade = self.quem_joga().map(|(uid, eu_estou)| {
+            let m = conv.membros.iter().find(|m| Some(m.uid.as_str()) == uid);
+            ui::palco::Atividade {
+                uid: m.map_or("", |m| &m.uid),
+                nome: m.map_or("Alguém", |m| &m.name),
+                avatar: m.and_then(|m| m.avatar.as_deref()),
+                eu_estou,
+            }
+        });
+        let foco = self
             .video_fixado
             .as_ref()
             .and_then(|(d, t)| self.videos.iter().find(|v| v.dono == *d && v.de_tela == *t));
-        let foco =
-            em_foco.map(|v| ui::video::renderiza_caixa_video(v, &self.pessoas, &self.meu_id, &est));
-        let transmissoes: Vec<Element<'a, Msg>> = self
-            .videos
+        Some(self.desenha_palco(pessoas, foco, atividade, false, None))
+    }
+
+    /// The video that is in a window of its own, while there is one to show.
+    pub(crate) fn video_na_outra_janela(&self) -> Option<&Video> {
+        let (dono, de_tela) = self.video_solto.as_ref()?;
+        self.videos
             .iter()
-            .map(|v| ui::video::renderiza_miniatura(v, &self.pessoas, &self.meu_id, &est))
-            .collect();
+            .find(|v| v.dono == *dono && v.de_tela == *de_tela)
+            .filter(|_| {
+                self.na_chamada
+                    && (!*de_tela || self.assistindo.contains(&(dono.clone(), *de_tela)))
+            })
+    }
+
+    pub(crate) fn palco_da_janela<'a>(&'a self, v: &'a Video, inteira: bool) -> Element<'a, Msg> {
+        self.desenha_palco(Vec::new(), Some(v), None, true, Some(inteira))
+    }
+
+    fn desenha_palco<'a>(
+        &'a self,
+        pessoas: Vec<ui::palco::PessoaNoPalco<'a>>,
+        foco: Option<&'a Video>,
+        atividade: Option<ui::palco::Atividade<'a>>,
+        tela_cheia: bool,
+        na_janela: Option<bool>,
+    ) -> Element<'a, Msg> {
         let pulso = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() % 2 == 0)
             .unwrap_or(false);
-        Some(ui::palco::palco(
-            &pessoas,
-            self.na_chamada,
-            &ui::palco::BarraDoPalco {
+        ui::palco::Palco {
+            pessoas,
+            videos: &self.videos,
+            na_chamada: self.na_chamada,
+            barra: ui::palco::BarraDoPalco {
                 mudo: self.mudo,
                 mudo_forcado: self.mudo_forcado,
                 camera: self.com_camera,
@@ -338,12 +623,25 @@ impl SalaAberta {
                 menu_dispositivos_aberto: self.popup_voz_aberto,
                 menu_atividades_aberto: self.painel == Some(PainelFlutuante::Atividades),
                 menu_mais_aberto: self.painel == Some(PainelFlutuante::MaisPalco),
+                menu_tela_aberto: self.painel == Some(PainelFlutuante::Tela),
                 sons_abertos: self.painel == Some(PainelFlutuante::Sons),
             },
             pulso,
-            transmissoes,
+            est: ui::video::EstadoTransmissao {
+                pessoas: &self.pessoas,
+                meu_id: &self.meu_id,
+                tela_cheia,
+                assistindo: &self.assistindo,
+                ocultar_propria: self.previa_propria_oculta,
+                espectadores: self.espectadores_da_tela.len(),
+                solto: self.video_solto.as_ref(),
+                na_janela,
+            },
             foco,
-        ))
+            atividade,
+            altura_fixa: self.altura_palco.is_some(),
+        }
+        .desenha()
     }
 
     /// Barra de cima: nome da conversa, ligar, fixadas, adicionar pessoas,
@@ -351,23 +649,26 @@ impl SalaAberta {
     fn barra_superior<'a>(
         &'a self,
         info: Option<&ui::conversa::InfoConversa<'a>>,
+        painel_aberto: bool,
+        estreita: bool,
     ) -> Element<'a, Msg> {
         let topo = ui::conversa::cabecalho(
             &self.titulo,
             info,
             &ui::conversa::EstadoCabecalho {
-                painel_aberto: self.painel_direito_aberto,
+                // The results take the place of the members.
+                painel_aberto: painel_aberto && self.historico.achadas.is_none(),
+                estreita,
                 busca: &self.busca_chat,
-                fixadas_ativas: self.fixadas_ativas,
-                tem_fixada: self.mensagem_fixada.is_some(),
+                fixadas_abertas: self.painel == Some(PainelFlutuante::Fixadas),
                 na_chamada: self.na_chamada,
             },
         );
         container(topo)
             .padding(if self.densidade == ui::layout::Densidade::Compacta {
-                [4, 10]
+                [0, 10]
             } else {
-                [8, 16]
+                [0, 16]
             })
             .width(Length::Fill)
             .into()
@@ -377,51 +678,48 @@ impl SalaAberta {
         &'a self,
         info: Option<&ui::conversa::InfoConversa<'a>>,
         avisos: &'a avisos::EstadoAvisos,
-    ) -> Element<'a, Msg> {
-        if let Some((dono_tc, tela_tc)) = &self.video_em_tela_cheia
-            && self
+    ) -> (Option<Element<'a, Msg>>, Option<Chat<'a>>) {
+        if let Some((dono, tela)) = &self.video_em_tela_cheia
+            && let Some(v) = self
                 .videos
                 .iter()
-                .any(|v| v.dono == *dono_tc && v.de_tela == *tela_tc)
+                .find(|v| v.dono == *dono && v.de_tela == *tela)
         {
-            return ui::video::renderiza_videos(
-                &self.videos,
-                &self.pessoas,
-                &self.meu_id,
-                self.modo_video,
-                self.video_fixado.as_ref(),
-                self.ultimo_falante.as_deref(),
-                &ui::video::EstadoTransmissao {
-                    tela_cheia: self.video_em_tela_cheia.as_ref(),
-                    assistindo: &self.assistindo,
-                    ocultar_propria: self.previa_propria_oculta,
-                    espectadores: self.espectadores_da_tela.len(),
-                    controles_visiveis: self.ultimo_movimento.elapsed()
-                        < std::time::Duration::from_secs(2),
-                },
+            return (
+                Some(self.desenha_palco(Vec::new(), Some(v), None, true, None)),
+                None,
             );
         }
 
-        let foco_ativo = self
-            .video_fixado
-            .as_ref()
-            .is_some_and(|(d, t)| self.videos.iter().any(|v| v.dono == *d && v.de_tela == *t));
+        let jogo_aberto = self.jogo_no_palco().is_some();
+        // How the stage and the chat share the height (nothing: stage as tall
+        // as it needs).
+        let partes = if jogo_aberto {
+            Some((72, 28))
+        } else if self.na_chamada && !self.videos.is_empty() {
+            Some((3, 2))
+        } else if self.quem_joga().is_some() {
+            Some((2, 3))
+        } else {
+            None
+        };
         let mut col_midia = Column::new();
         // Divider dragged: the stage has that height and the chat takes the rest.
-        let altura_palco = self.altura_palco.filter(|_| self.na_chamada);
-        if foco_ativo && altura_palco.is_none() {
-            // Transmissão em foco: a área de mídia ganha ~60% da altura.
-            col_midia = col_midia.height(Length::FillPortion(3));
+        let altura_palco = self
+            .altura_palco
+            .filter(|_| self.na_chamada && !jogo_aberto);
+        if let (Some((midia, _)), None) = (partes, altura_palco) {
+            col_midia = col_midia.height(Length::FillPortion(midia));
         }
         let mut tem_midia = false;
 
-        let tem_palco = if let Some(p) = self.palco(info, avisos) {
+        if let Some(p) = self.palco(info, avisos) {
             let p: Element<'a, Msg> = match altura_palco {
                 Some(h) => container(p)
                     .center_y(Length::Fixed(h))
                     .width(Length::Fill)
                     .style(|_| container::Style {
-                        background: Some(iced::Background::Color(tema::cores().palco)),
+                        background: Some(iced::Background::Color(ui::palco::fundo())),
                         ..Default::default()
                     })
                     .into(),
@@ -432,123 +730,50 @@ impl SalaAberta {
                     .on_show(|t| Msg::PalcoMedido(t.height))
                     .on_resize(|t| Msg::PalcoMedido(t.height)),
             );
-            if self.na_chamada {
+            if self.na_chamada && !jogo_aberto {
                 col_midia = col_midia.push(divisoria_do_palco(self.arrasto_palco.is_some()));
             }
             tem_midia = true;
-            true
-        } else {
-            false
+        }
+
+        // Over the chat: a notice coming or going does not move what is read.
+        let recados = [
+            self.aviso
+                .as_ref()
+                .map(|a| ("aviso", aviso(a.clone(), Some(Msg::FechaAviso)))),
+            self.falando_no_mudo.then(|| {
+                let a = ui::voz::aviso_falando_no_mudo(self.mudo_forcado);
+                ("aviso-mudo", a)
+            }),
+            self.aviso_eco.then(|| ("aviso-eco", ui::voz::aviso_eco())),
+        ];
+        let recados = Column::with_children(recados.into_iter().flatten().map(|(id, a)| {
+            let a = iced::widget::opaque(ui::efeitos::entrada_de(id, a, (0.5, 0.0)));
+            container(a).max_width(620).into()
+        }))
+        .spacing(6);
+
+        let altura_chat = match (partes, altura_palco) {
+            (Some((_, chat)), None) => Length::FillPortion(chat),
+            _ => Length::Fill,
         };
-
-        if let Some(a) = &self.aviso {
-            col_midia = col_midia
-                .push(container(aviso(a.clone(), Some(Msg::FechaAviso))).padding([10, 16]));
-            tem_midia = true;
-        }
-        if self.apresentando {
-            // Sem isto, a única pista de que a tela está saindo era o ícone
-            // aceso no canto — fácil de esquecer apresentando.
-            let faixa = row![
-                svg(icones::tela())
-                    .width(16)
-                    .height(16)
-                    .style(tema::icone_cor(tema::cores().destaque)),
-                text("Você está apresentando a tela.")
-                    .size(13)
-                    .width(Length::Fill),
-                button(text("Parar").size(13))
-                    .padding([5, 12])
-                    .style(tema::botao_secundario)
-                    .on_press(Msg::ParaTela),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center);
-            col_midia = col_midia.push(
-                container(faixa)
-                    .padding([8, 16])
-                    .width(Length::Fill)
-                    .style(tema::painel_lateral),
-            );
-            col_midia = col_midia.push(linha_horizontal());
-            tem_midia = true;
-        }
-        if let Some(pa) = &self.painel_audio {
-            col_midia =
-                col_midia.push(container(ui::audio::painel_config_audio(pa)).padding([10, 16]));
-            col_midia = col_midia.push(linha_horizontal());
-            tem_midia = true;
-        }
-        if self.falando_no_mudo {
-            col_midia = col_midia.push(
-                container(ui::voz::aviso_falando_no_mudo(self.mudo_forcado)).padding([6, 16]),
-            );
-            col_midia = col_midia.push(linha_horizontal());
-            tem_midia = true;
-        }
-        if self.aviso_eco {
-            col_midia = col_midia.push(container(ui::voz::aviso_eco()).padding([6, 16]));
-            col_midia = col_midia.push(linha_horizontal());
-            tem_midia = true;
-        }
-        if !self.videos.is_empty() && !tem_palco {
-            col_midia = col_midia.push(ui::video::renderiza_videos(
-                &self.videos,
-                &self.pessoas,
-                &self.meu_id,
-                self.modo_video,
-                self.video_fixado.as_ref(),
-                self.ultimo_falante.as_deref(),
-                &ui::video::EstadoTransmissao {
-                    tela_cheia: None,
-                    assistindo: &self.assistindo,
-                    ocultar_propria: self.previa_propria_oculta,
-                    espectadores: self.espectadores_da_tela.len(),
-                    controles_visiveis: true,
-                },
-            ));
-            col_midia = col_midia.push(linha_horizontal());
-            tem_midia = true;
-        }
-
-        let mut col_chat = Column::new().height(if foco_ativo && altura_palco.is_none() {
-            Length::FillPortion(2)
-        } else {
-            Length::Fill
-        });
-
-        if self.fixadas_ativas
-            && let Some(fixada) = &self.mensagem_fixada
-        {
-            col_chat = col_chat.push(ui::chat::barra_fixada(fixada));
-        }
-
-        let mensagens_visiveis = ui::chat::filtra_mensagens(&self.mensagens, &self.busca_chat);
-        if self.busca_chat_aberta {
-            col_chat = col_chat.push(ui::chat::barra_busca_chat(
-                &self.busca_chat,
-                mensagens_visiveis.len(),
-                self.mensagens.len(),
-            ));
-        }
+        let mut col_chat = Column::new().height(Length::Fill);
 
         let mut mensagens = Column::new()
             .spacing(self.densidade.espacamento_mensagens())
             .padding(if self.densidade == ui::layout::Densidade::Compacta {
-                [4, 8]
+                [4, 0]
             } else {
-                [12, 16]
+                [16, 0]
             });
-        if mensagens_visiveis.is_empty() {
-            let aviso_vazio = if !self.busca_chat.trim().is_empty() {
-                "Nenhuma mensagem encontrada para essa busca."
-            } else {
-                "Nenhuma mensagem ainda. O que for escrito aqui fica salvo na sala."
-            };
-            mensagens = mensagens.push(text(aviso_vazio).size(13).style(fraco));
+        if self.historico.mais {
+            mensagens = mensagens.push(ui::historico::carregando());
+        } else if self.historico_chegou {
+            mensagens = mensagens.push(ui::conversa::comeco(info, &self.titulo));
         }
+        let nomes = ui::mencao::nomes_de(info.map(|i| i.conversa));
         let mut anterior: Option<(&str, i64)> = None;
-        for m in &mensagens_visiveis {
+        for m in &self.mensagens {
             if anterior.is_none_or(|(_, ts)| !ui::conversa::mesmo_dia(ts, m.ts)) {
                 mensagens = mensagens.push(ui::conversa::separador_de_dia(m.ts));
                 anterior = None;
@@ -577,7 +802,8 @@ impl SalaAberta {
             }
             // Mensagens seguidas da mesma pessoa em até 5 minutos se juntam
             // sob um cabeçalho só, como no Discord.
-            let junta = anterior.is_some_and(|(a, ts)| a == m.autor && m.ts - ts < 5 * 60 * 1000);
+            let junta = m.resposta_a.is_none()
+                && anterior.is_some_and(|(a, ts)| a == m.autor && m.ts - ts < 5 * 60 * 1000);
             let foto = m
                 .uid
                 .as_deref()
@@ -591,34 +817,36 @@ impl SalaAberta {
                         .find(|p| p.uid.is_some() && p.uid == m.uid)
                         .and_then(|p| p.avatar.as_deref())
                 });
-            mensagens = mensagens.push(self.linha_de_mensagem(m, !junta, foto));
+            mensagens = mensagens.push(self.linha_de_mensagem(m, !junta, foto, &nomes, info));
             anterior = Some((&m.autor, m.ts));
         }
-
-        let mut area_envio = Column::new().spacing(4);
-        if self.nao_lidas > 0 {
-            area_envio = area_envio.push(ui::chat::pilula_nao_lidas(self.nao_lidas));
+        for e in self.enviando.iter().filter(|e| e.demora()) {
+            mensagens = mensagens.push(ui::chat::mensagem_enviando(&e.texto));
         }
+        mensagens = mensagens.extend(ui::envio::cartoes(&self.entrada.sala));
+
+        // What is above the text inside the message box: whisper, edit, reply, file.
+        let mut barras = Column::new();
         if !self.sussurro_alvos.is_empty() {
             let presentes = self
                 .pessoas
                 .iter()
                 .filter(|p| !p.eu && self.sussurro_alvos.iter().any(|a| a.mesma_pessoa(p)))
                 .count();
-            area_envio = area_envio.push(ui::chat::barra_sussurro(
+            barras = barras.push(ui::chat::barra_sussurro(
                 &self.sussurro_alvos,
                 presentes,
                 self.erro_sussurro.as_deref(),
             ));
         }
         if self.editando.is_some() {
-            area_envio = area_envio.push(ui::chat::barra_edicao());
+            barras = barras.push(ui::chat::barra_edicao());
         }
         if let Some(resp) = &self.resposta_pendente {
-            area_envio = area_envio.push(ui::chat::barra_resposta(resp));
+            barras = barras.push(ui::chat::barra_resposta(resp));
         }
-        if let Some(anexo) = &self.imagem_pendente {
-            area_envio = area_envio.push(ui::chat::barra_previa_anexo(anexo));
+        if !self.imagens_pendentes.is_empty() {
+            barras = barras.push(ui::anexos::cartoes(&self.imagens_pendentes));
         }
         let mut nomes_digitando: Vec<&str> = self
             .digitando_remotos
@@ -628,39 +856,9 @@ impl SalaAberta {
         nomes_digitando.sort_unstable();
         nomes_digitando.dedup();
 
-        if let Some(txt) = ui::chat::texto_digitando(&nomes_digitando) {
-            area_envio =
-                area_envio.push(container(ui::chat::barra_digitando(txt)).padding([0, 16]));
-        }
+        let digitando = ui::chat::texto_digitando(&nomes_digitando).map(ui::chat::barra_digitando);
 
-        if let Some(filtro) = ui::chat::detecta_comando_rascunho(&self.rascunho) {
-            // Só sugere: quem decide é o servidor (login "val47").
-            // `entrada.nome` é o nome de exibição ("Val47"); o login está na conversa.
-            let eh_dev = info.and_then(|i| i.meu_usuario) == Some("val47");
-            let eh_grupo = self.entrada.sala.starts_with("grp_");
-            let sugestoes = ui::chat::filtra_comandos_chat(filtro, eh_dev, eh_grupo);
-            if !sugestoes.is_empty() {
-                area_envio = area_envio.push(ui::chat::menu_comandos_chat(&sugestoes));
-            }
-        }
-
-        if let Some(prefixo) = ui::chat::detecta_mencao_rascunho(&self.rascunho) {
-            let candidatos = info.map_or_else(Vec::new, |i| {
-                ui::chat::filtra_candidatos_mencao(prefixo, &i.conversa.membros, i.meu_usuario)
-            });
-            if !candidatos.is_empty() {
-                area_envio = area_envio.push(ui::chat::menu_autocompletar_mencao(&candidatos));
-            }
-        }
-
-        let wordle_ativo = self.wordle.as_ref().is_some_and(|w| {
-            w.modo != ui::wordle::ModoWordle::Minimizado
-                && w.estado.as_ref().and_then(|e| e.fim.as_ref()).is_none()
-        });
-
-        let placeholder = if wordle_ativo {
-            "Wordle em andamento (digite seu palpite diretamente no teclado)...".to_string()
-        } else if self.editando.is_some() {
+        let placeholder = if self.editando.is_some() {
             "Editar mensagem...".to_string()
         } else if let Some(r) = &self.resposta_pendente {
             format!("Respondendo a {}...", r.autor)
@@ -674,42 +872,67 @@ impl SalaAberta {
                     .join(", ")
             )
         } else {
-            format!("Conversar em {}", self.titulo)
+            let arroba = if self.entrada.sala.starts_with("dm_") {
+                "@"
+            } else {
+                ""
+            };
+            format!("Conversar em {arroba}{}", self.titulo)
         };
 
-        let mut campo = text_input(&placeholder, &self.rascunho)
-            .id("chat-rascunho-input")
-            .padding([10, 12])
-            .size(14)
-            .style(tema::campo_mensagem);
-
-        if !wordle_ativo {
-            campo = campo
-                .on_input(Msg::Rascunho)
-                .on_paste(Msg::ColaRascunho)
-                .on_submit(Msg::EnviaChat);
-        }
+        let vazio = self.rascunho.is_empty();
+        let sugerindo = !self.sugestoes_fechadas
+            && !ui::sugestoes::para(
+                &self.rascunho,
+                info.map(|i| i.conversa),
+                info.and_then(|i| i.meu_usuario),
+            )
+            .is_empty();
+        let campo = ui::selecionavel::campo(
+            "chat-rascunho-input",
+            &placeholder,
+            &self.campo,
+            &self.rascunho,
+            &nomes,
+            move |k| tecla_do_campo(k, vazio, sugerindo),
+        );
 
         let dx = anim::balanco("botao-gif") * 16.0;
-        let botao_gif = button(text("GIF").size(12).font(negrito()))
-            .style(if self.painel == Some(PainelFlutuante::Gif) {
-                tema::botao_primario
-            } else {
-                tema::botao_secundario
-            })
-            .padding(iced::Padding {
-                top: 6.0,
-                bottom: 6.0,
-                left: (8.0 + dx).max(0.0),
-                right: (8.0 - dx).max(0.0),
-            })
-            .on_press(Msg::AlternaPainelGif);
+        let gif_aberto = self.painel == Some(PainelFlutuante::Gif);
+        // Drawn like the other icons: a filled shape with the letters cut out.
+        let botao_gif = button(
+            container(
+                container(
+                    text("GIF")
+                        .size(10)
+                        .font(negrito())
+                        .color(tema::cores().elevado),
+                )
+                .center_x(24)
+                .center_y(20)
+                .style(move |_| container::Style {
+                    background: Some(iced::Background::Color(if gif_aberto {
+                        tema::cores().texto
+                    } else {
+                        tema::cores().texto_medio
+                    })),
+                    border: iced::border::rounded(5),
+                    ..Default::default()
+                }),
+            )
+            .center(Length::Fill),
+        )
+        .width(36)
+        .height(36)
+        .padding(iced::Padding::ZERO.left(dx.max(0.0)).right((-dx).max(0.0)))
+        .style(tema::botao_icone(gif_aberto, false))
+        .on_press(Msg::AlternaPainelGif);
         let botao_gif = ui::efeitos::com_hover("botao-gif", botao_gif);
 
         // Com o popup aberto, a dica sairia em cima dele (como na barra da chamada).
         let mais_aberto = self.painel == Some(PainelFlutuante::Mais);
         let botao_mais = botao_icone(
-            icones::mais_circulo(),
+            icones::mais(),
             mais_aberto,
             false,
             Some(Msg::AlternaMenuMais),
@@ -737,50 +960,168 @@ impl SalaAberta {
         } else {
             crate::ui::efeitos::com_dica(botao_emoji, "Emoji", iced::widget::tooltip::Position::Top)
         };
-        let mut envio = row![botao_mais, campo]
-            .spacing(6)
-            .align_y(Alignment::Center);
-        if self.gif_ativo && self.sussurro_alvos.is_empty() {
-            envio = envio.push(botao_gif);
-        }
-        let envio = envio
-            .push(botao_emoji)
-            .push(crate::ui::efeitos::com_dica(
-                botao_icone(
-                    icones::enviar(),
-                    false,
-                    false,
-                    (!self.rascunho.trim().is_empty() || self.imagem_pendente.is_some())
-                        .then_some(Msg::EnviaChat),
-                ),
-                "Enviar mensagem",
+        let atividades_abertas = self.painel == Some(PainelFlutuante::Atividades);
+        let botao_atividades = botao_icone(
+            icones::atividades(),
+            atividades_abertas,
+            false,
+            Some(Msg::AlternaMenuAtividades),
+        );
+        let botao_atividades = if atividades_abertas {
+            botao_atividades
+        } else {
+            crate::ui::efeitos::com_dica(
+                botao_atividades,
+                "Atividades",
                 iced::widget::tooltip::Position::Top,
-            ))
-            .padding([10, 16]);
-
-        area_envio = area_envio.push(envio);
+            )
+        };
+        let mut botoes = row![].spacing(4).align_y(Alignment::Center);
+        let restam = ui::chat::letras_que_restam(&self.rascunho);
+        if restam <= 200 {
+            let c = tema::cores();
+            let cor = if restam < 0 { c.perigo } else { c.texto_medio };
+            botoes = botoes.push(container(text(restam).size(12).color(cor)).padding([0, 6]));
+        }
+        if self.gif_ativo && self.sussurro_alvos.is_empty() {
+            botoes = botoes.push(botao_gif);
+        }
+        // Measures taken from Discord: 58 px tall with one line, the text on the
+        // same column as the messages, the icons 40 px apart.
+        let envio = row![
+            container(botao_mais).center_x(40).padding([10, 0]),
+            container(campo)
+                .width(Length::Fill)
+                .padding(iced::Padding::from([17, 0]).left(16)),
+            container(botoes.push(botao_emoji).push(botao_atividades)).padding([10, 0]),
+        ]
+        .padding(iced::Padding::ZERO.left(8).right(10));
+        let envio = container(column![barras, envio]).clip(true).style(|_| {
+            let c = tema::cores();
+            container::Style {
+                background: Some(iced::Background::Color(c.elevado)),
+                border: iced::Border {
+                    color: tema::mistura(c.elevado, c.texto, 0.06),
+                    width: 1.0,
+                    radius: tema::RAIO.into(),
+                },
+                ..Default::default()
+            }
+        });
+        let area_envio = container(envio).padding(iced::Padding::from(8).top(0));
 
         col_chat = col_chat
-            .push(
-                scrollable(mensagens)
+            .push(iced::widget::stack![
+                // A short conversation sits on the field, not under the header.
+                container(
+                    scrollable(ui::fluido::empurra(
+                        ui::historico::id_do_chat(&self.entrada.sala),
+                        mensagens
+                    ))
+                    .id(ui::historico::ID_ROLAGEM)
                     .anchor_bottom()
-                    .height(Length::Fill)
-                    .style(tema::rolagem),
+                    .on_scroll(|v| { Msg::Historico(ui::historico::HistoricoMsg::Rolou(v)) })
+                    .style(tema::rolagem)
+                )
+                .height(Length::Fill)
+                .align_y(Alignment::End),
+                container(recados).center_x(Length::Fill).padding([10, 16]),
+                // Over the messages: opening it does not move the chat.
+                container(
+                    Column::new()
+                        .spacing(4)
+                        .extend(
+                            (self.nao_lidas > 0)
+                                .then(|| ui::chat::pilula_nao_lidas(self.nao_lidas))
+                        )
+                        .extend(if self.nao_lidas == 0 {
+                            self.barra_do_presente()
+                        } else {
+                            None
+                        })
+                        .extend(self.popup_de_sugestoes(info, avisos)),
+                )
+                .height(Length::Fill)
+                .align_y(Alignment::End)
+                .padding(iced::Padding::from([0, 16]).bottom(4)),
+            ])
+            // Always there, so the field does not jump when somebody types.
+            .push(
+                container(Column::new().extend(digitando))
+                    .height(24)
+                    .align_y(Alignment::Center)
+                    .padding([0, 24]),
             )
             .push(area_envio);
 
-        if self
-            .wordle
-            .as_ref()
-            .is_some_and(|w| w.modo == ui::wordle::ModoWordle::Expandido)
-        {
-            return col_midia.into();
+        if self.jogo_no_palco() == Some(ui::wordle::ModoWordle::Expandido) {
+            return (Some(col_midia.into()), None);
         }
-        if tem_midia {
-            column![col_midia, col_chat].into()
-        } else {
-            col_chat.into()
+        (
+            tem_midia.then(|| col_midia.into()),
+            Some((col_chat.into(), altura_chat)),
+        )
+    }
+
+    /// The text of a message, each block drawn in its own way.
+    fn blocos_da_mensagem<'a>(
+        &'a self,
+        m: &'a Mensagem,
+        tipos: &'a [ui::marcacao::Tipo],
+        nomes: &ui::mencao::Nomes,
+    ) -> Vec<Element<'a, Msg>> {
+        use ui::marcacao::Tipo;
+        let c = tema::cores();
+        let ultimo = tipos.len().saturating_sub(1);
+        let mut v: Vec<Element<'a, Msg>> = Vec::with_capacity(tipos.len());
+        for (idx, tipo) in tipos.iter().enumerate() {
+            let chave = format!("{}#{idx}", m.id);
+            let Some(sel) = self.selecionaveis.get(&chave) else {
+                continue;
+            };
+            let (tamanho, cor) = match tipo {
+                Tipo::Titulo(1) => (24.0, c.texto),
+                Tipo::Titulo(2) => (20.0, c.texto),
+                Tipo::Miudo => (12.0, c.texto_fraco),
+                Tipo::Codigo { .. } => (13.0, c.texto),
+                Tipo::Texto if tipos.len() == 1 && ui::chat::so_emoji(&sel.texto) => {
+                    (44.0, c.texto)
+                }
+                _ => (tema::TEXTO_CHAT, c.texto),
+            };
+            let texto = ui::selecionavel::vista(&chave, sel, tamanho, cor, nomes);
+            let texto = match tipo {
+                Tipo::Codigo { linguagem } => {
+                    ui::chat::renderiza_bloco_codigo(linguagem, &sel.texto, texto)
+                }
+                Tipo::Citacao => iced::widget::stack![
+                    container(texto).padding(iced::Padding::ZERO.left(16)),
+                    container(space().width(4).height(Length::Fill)).style(move |_| {
+                        container::Style {
+                            background: Some(tema::mistura(c.forte, c.texto, 0.16).into()),
+                            border: iced::Border::default().rounded(2),
+                            ..Default::default()
+                        }
+                    }),
+                ]
+                .into(),
+                Tipo::Titulo(_) => container(texto)
+                    .padding(iced::Padding::ZERO.top(if idx == 0 { 0 } else { 8 }))
+                    .into(),
+                _ => texto,
+            };
+            let editada = m.editada_em.is_some() && idx == ultimo;
+            v.push(match tipo {
+                Tipo::Codigo { .. } if editada => {
+                    column![texto, ui::chat::tag_editada()].spacing(2).into()
+                }
+                _ if editada => row![texto, ui::chat::tag_editada()]
+                    .align_y(Alignment::End)
+                    .into(),
+                _ => texto,
+            });
         }
+        v
     }
 
     pub(crate) fn linha_de_mensagem<'a>(
@@ -788,6 +1129,8 @@ impl SalaAberta {
         m: &'a Mensagem,
         cabecalho: bool,
         foto: Option<&'a str>,
+        nomes: &ui::mencao::Nomes,
+        info: Option<&ui::conversa::InfoConversa<'a>>,
     ) -> Element<'a, Msg> {
         if m.extra.app.as_deref() == Some("wordle") {
             return ui::efeitos::linha_com_hover(
@@ -798,14 +1141,38 @@ impl SalaAberta {
                         .wordle_dia
                         .as_deref()
                         .and_then(|d| self.wordle_grupo.get(d)),
+                    info.zip(m.extra.quem.as_deref())
+                        .and_then(|(i, q)| i.conversa.membros.iter().find(|x| x.name == q)),
                 ))
-                .padding([0, 4])
+                .padding(iced::Padding::from([0, 16]).top(16))
+                .width(Length::Fill)
+                .into(),
+            );
+        }
+        if m.extra.app.as_deref() == Some("xadrez") {
+            return ui::efeitos::linha_com_hover(
+                &format!("msg-{}", m.id),
+                container(ui::xadrez::mensagem_app(
+                    m,
+                    info.map_or(&[], |i| i.conversa.membros.as_slice()),
+                    self.meu_uid.as_deref(),
+                    self.xadrez.as_ref().map(|x| x.id.as_str()),
+                ))
+                .padding(iced::Padding::from([0, 16]).top(16))
                 .width(Length::Fill)
                 .into(),
             );
         }
         let eh_minha = ui::chat::eh_minha_mensagem(m, &self.entrada.nome, self.meu_uid.as_deref());
         let mut corpo = Column::new().spacing(4);
+        // A reply already brings its own space above.
+        let topo = if !cabecalho {
+            0.0
+        } else if m.resposta_a.is_some() {
+            4.0
+        } else {
+            16.0
+        };
         if cabecalho {
             let mut linha_topo = row![];
             if m.sussurro {
@@ -818,14 +1185,15 @@ impl SalaAberta {
                     let cor = tema::mistura(tema::texto_forte(), iced::Color::WHITE, t);
                     ui::efeitos::com_hover(
                         &id_nome,
-                        iced::widget::mouse_area(ui::nome::nome_de(
+                        button(ui::nome::nome_de(
                             m.uid.as_deref().unwrap_or(""),
                             &m.autor,
-                            15.0,
+                            16.0,
                             cor,
-                            negrito(),
+                            tema::media(),
                         ))
-                        .interaction(iced::mouse::Interaction::Pointer)
+                        .padding(0)
+                        .style(tema::botao_transparente)
                         .on_press(Msg::AbrePrevia {
                             uid: m.uid.clone(),
                             nome: m.autor.clone(),
@@ -835,10 +1203,12 @@ impl SalaAberta {
                 })
                 .push(ui::texto_sel::texto_sel(
                     ui::conversa::quando(m.ts),
-                    11.5,
+                    12.0,
                     tema::texto_apagado(),
                 ))
                 .spacing(8)
+                // With the space of the column: 22 px from name to text.
+                .height(18)
                 .align_y(Alignment::Center);
 
             corpo = corpo.push(linha_topo);
@@ -854,44 +1224,24 @@ impl SalaAberta {
                 .align_y(Alignment::Center),
             );
         }
-        if let Some(resp) = &m.resposta_a {
-            corpo = corpo.push(ui::chat::citacao_resposta(resp));
-        }
-        if !m.texto.is_empty() {
-            let trechos = ui::chat::separa_blocos_codigo(&m.texto);
-            for (idx, trecho) in trechos.into_iter().enumerate() {
-                match trecho {
-                    ui::chat::TrechoMensagem::BlocoCodigo { linguagem, codigo } => {
-                        corpo = corpo.push(ui::chat::renderiza_bloco_codigo(linguagem, codigo));
-                    }
-                    ui::chat::TrechoMensagem::Texto(t) => {
-                        let chave = format!("{}#{idx}", m.id);
-                        if t.is_empty() {
-                        } else if let Some(sel) = self.selecionaveis.get(&chave) {
-                            let tam = if ui::chat::so_emoji(t) {
-                                44.0
-                            } else {
-                                tema::TEXTO_CHAT
-                            };
-                            let texto = ui::selecionavel::vista(&chave, sel, tam);
-                            corpo = corpo.push(if m.editada_em.is_some() && idx == 0 {
-                                row![texto, ui::chat::tag_editada()]
-                                    .align_y(Alignment::End)
-                                    .into()
-                            } else {
-                                texto
-                            });
-                        } else {
-                            corpo = corpo.push(ui::chat::renderiza_texto_com_links(
-                                t,
-                                m.editada_em.is_some() && idx == 0,
-                            ));
-                        }
-                    }
+        // Older apps send the command along with the poll.
+        if !m.texto.is_empty() && m.enquete.is_none() {
+            match self.blocos.get(&m.id) {
+                Some((_, tipos)) => {
+                    corpo = corpo.extend(self.blocos_da_mensagem(m, tipos, nomes));
+                }
+                None => {
+                    corpo = corpo.push(ui::chat::renderiza_texto_com_links(
+                        &m.texto,
+                        m.editada_em.is_some(),
+                    ));
                 }
             }
         } else if m.editada_em.is_some() {
             corpo = corpo.push(ui::chat::tag_editada());
+        }
+        if m.gif.is_none() {
+            corpo = corpo.extend(ui::previa_link::cartoes(&m.texto));
         }
         if let Some(a) = &m.extra.arquivo {
             corpo = corpo.push(card_de_arquivo(a));
@@ -906,7 +1256,8 @@ impl SalaAberta {
             let img_elem = image(quadro)
                 .width(Length::Shrink)
                 .height(Length::Shrink)
-                .content_fit(iced::ContentFit::ScaleDown);
+                .content_fit(iced::ContentFit::ScaleDown)
+                .border_radius(tema::RAIO);
             // Hover: outline; pressed: the selection color, like selected text.
             let (hover, pressionada) = (
                 crate::gifanim::em_hover(&chave_gif),
@@ -927,25 +1278,33 @@ impl SalaAberta {
                                 iced::Color::TRANSPARENT
                             },
                             width: 2.0,
-                            radius: 4.0.into(),
+                            radius: tema::RAIO.into(),
                         },
                         ..Default::default()
                     }
                 });
-            let img_elem = iced::widget::mouse_area(iced::widget::stack![img_elem, realce])
+            // The largest a picture gets in the chat; a click shows all of it.
+            let img_elem = container(iced::widget::stack![img_elem, realce])
+                .max_width(550)
+                .max_height(350);
+            let img_elem = iced::widget::mouse_area(img_elem)
                 .on_enter(Msg::HoverGif(Some(chave_gif.clone())))
                 .on_exit(Msg::HoverGif(None));
             // Clique abre a prévia grande no próprio app (GIF e imagem).
             let titulo = if m.gif.is_some() { "GIF" } else { "Imagem" };
             corpo = corpo.push(
-                img_elem
-                    .interaction(iced::mouse::Interaction::Pointer)
-                    .on_press(Msg::PressionaImagem(chave_gif))
-                    .on_release(Msg::AbreImagemMensagem {
-                        id: m.id.clone(),
-                        titulo: format!("{titulo} de {}", m.autor),
-                    })
-                    .on_right_press(Msg::AbreMenuImagem(m.id.clone())),
+                container(
+                    img_elem
+                        .interaction(iced::mouse::Interaction::Pointer)
+                        .on_press(Msg::PressionaImagem(chave_gif))
+                        .on_release(Msg::AbreImagemMensagem {
+                            id: m.id.clone(),
+                            titulo: format!("{titulo} de {}", m.autor),
+                        })
+                        .on_right_press(Msg::AbreMenuImagem(m.id.clone())),
+                )
+                // Pictures sent together do not touch.
+                .padding([2, 0]),
             );
         } else if let Some(g) = &m.gif {
             corpo = corpo.push(ui::chat::gif_carregando(g));
@@ -953,11 +1312,12 @@ impl SalaAberta {
         if let Some(enq) = &m.enquete {
             let minha_chave =
                 ui::chat::minha_chave_voto(&self.entrada.nome, self.meu_uid.as_deref());
-            corpo = corpo.push(ui::chat::renderiza_enquete(
+            corpo = corpo.push(ui::enquete::cartao(
                 &m.id,
                 enq,
                 &m.votos,
                 &minha_chave,
+                self.votando.get(&m.id),
             ));
         }
         if let Some(reacoes) =
@@ -976,7 +1336,7 @@ impl SalaAberta {
         );
         let mut cont = container(corpo)
             .padding(iced::Padding {
-                top: if cabecalho { 14.0 } else { 0.0 },
+                top: topo,
                 bottom: if m.sussurro { 4.0 } else { 0.0 },
                 left: if m.sussurro { 8.0 } else { 0.0 },
                 right: if m.sussurro { 8.0 } else { 0.0 },
@@ -990,7 +1350,7 @@ impl SalaAberta {
         // seguintes, para o texto alinhar.
         let lateral: Element<'a, Msg> = if cabecalho {
             container(
-                iced::widget::mouse_area(ui::avatar::avatar(
+                button(ui::avatar::avatar(
                     foto,
                     m.uid.as_deref().unwrap_or(&m.autor),
                     &m.autor,
@@ -998,7 +1358,8 @@ impl SalaAberta {
                     None,
                     tema::cores().fundo,
                 ))
-                .interaction(iced::mouse::Interaction::Pointer)
+                .padding(0)
+                .style(tema::botao_transparente)
                 .on_press(Msg::AbrePrevia {
                     uid: m.uid.clone(),
                     nome: m.autor.clone(),
@@ -1006,33 +1367,60 @@ impl SalaAberta {
                 }),
             )
             .padding(iced::Padding {
-                top: 14.0,
+                top: topo + 2.0,
                 ..Default::default()
             })
             .into()
         } else {
-            space().width(40).into()
+            // The time, while the mouse is on the message.
+            let hora = ui::conversa::hora(m.ts);
+            container(
+                text(hora)
+                    .size(11)
+                    .color(if anim::dentro(&format!("msg-{}", m.id)) {
+                        tema::texto_apagado()
+                    } else {
+                        iced::Color::TRANSPARENT
+                    }),
+            )
+            .width(40)
+            .align_x(Alignment::End)
+            .padding(iced::Padding::ZERO.top(topo + 4.0))
+            .into()
         };
         let id_hover = format!("msg-{}", m.id);
         let c = tema::cores();
         let t = anim::t(&id_hover);
+        let destaque = self.historico.destaque(&m.id);
         let linha =
             // Altura mínima de 24: cabe a barra de hover (que fica por cima da
             // linha) sem afastar as mensagens seguidas.
-            container(row![lateral, cont, space().height(24)].spacing(12)).style(move |_| {
+            container(
+                Column::new()
+                    .extend(m.resposta_a.as_ref().map(|r| {
+                        let de = info.and_then(|i| {
+                            i.conversa.membros.iter().find(|x| x.name == r.autor)
+                        });
+                        container(ui::chat::citacao_resposta(r, de))
+                            .padding(iced::Padding::ZERO.top(if cabecalho { 12 } else { 4 }))
+                            .into()
+                    }))
+                    .push(row![lateral, cont, space().height(24)].spacing(16)),
+            )
+            .id(ui::historico::id_da_linha(&m.id))
+            .style(move |_| {
                 // Menção a mim: a linha inteira (avatar incluso) com fundo
                 // âmbar suave e uma faixa à esquerda, como no Discord.
-                let fundo = if me_mencionou {
+                let fundo = if destaque > 0.0 {
+                    Some(tema::mistura(c.fundo, c.destaque, 0.28 * destaque))
+                } else if me_mencionou {
                     Some(tema::mistura(
                         tema::mistura(c.fundo, c.alerta, 0.09),
                         c.texto,
                         0.05 * t,
                     ))
                 } else {
-                    (t > 0.01).then_some(iced::Color {
-                        a: 0.05 * t,
-                        ..c.texto
-                    })
+                    (t > 0.01).then(|| tema::veu(c.texto, 0.03 * t))
                 };
                 container::Style {
                     background: fundo.map(iced::Background::Color),
@@ -1044,8 +1432,9 @@ impl SalaAberta {
                 }
             })
             .padding(iced::Padding {
-                left: 4.0,
-                bottom: if me_mencionou { 2.0 } else { 0.0 },
+                left: 16.0,
+                right: 16.0,
+                bottom: if me_mencionou { 4.0 } else { 0.0 },
                 ..Default::default()
             });
         let linha: Element<'a, Msg> = if me_mencionou {
@@ -1074,16 +1463,15 @@ impl SalaAberta {
             space().into()
         };
         let conteudo: Element<'a, Msg> = iced::widget::stack![linha, barra].into();
-        iced::widget::mouse_area(conteudo)
-            .on_enter(Msg::Hover(id_hover.clone(), true))
-            .on_exit(Msg::Hover(id_hover, false))
-            .on_right_press(Msg::AbreMenuMensagem(m.id.clone()))
-            .into()
+        crate::ui::paira::paira(
+            id_hover,
+            iced::widget::mouse_area(conteudo).on_right_press(Msg::AbreMenuMensagem(m.id.clone())),
+        )
     }
 }
 
 /// Cartão de um arquivo anexado: ícone, nome, tamanho e botão de baixar.
-fn card_de_arquivo<'a>(a: &'a sala::ArquivoMsg) -> Element<'a, Msg> {
+pub(crate) fn card_de_arquivo<'a>(a: &'a sala::ArquivoMsg) -> Element<'a, Msg> {
     let c = tema::cores();
     let baixar = button(ui::efeitos::ico(icones::baixar(), 18.0, c.texto_medio))
         .padding(8)
@@ -1108,15 +1496,7 @@ fn card_de_arquivo<'a>(a: &'a sala::ArquivoMsg) -> Element<'a, Msg> {
     )
     .padding(12)
     .max_width(420)
-    .style(move |_| container::Style {
-        background: Some(iced::Background::Color(c.lateral)),
-        border: iced::Border {
-            color: c.borda,
-            width: 1.0,
-            radius: tema::RAIO_GRANDE.into(),
-        },
-        ..Default::default()
-    })
+    .style(ui::envio::cartao_estilo)
     .into()
 }
 
@@ -1139,4 +1519,29 @@ fn divisoria_do_palco<'a>(arrastando: bool) -> Element<'a, Msg> {
             .on_press(Msg::ArrastaPalco)
             .on_double_click(Msg::RestauraPalco),
     )
+}
+
+/// What the message field does with a key before the editor's own bindings.
+/// `None` leaves the key to the rest of the app.
+fn tecla_do_campo(
+    k: iced::widget::text_editor::KeyPress,
+    vazio: bool,
+    sugerindo: bool,
+) -> Option<iced::widget::text_editor::Binding<Msg>> {
+    use iced::keyboard::{Key, key::Named};
+    use iced::widget::text_editor::{Binding, Status};
+    if !matches!(k.status, Status::Focused { .. }) {
+        return None;
+    }
+    match k.key.as_ref() {
+        Key::Named(Named::Enter) if k.modifiers.shift() => Some(Binding::Enter),
+        Key::Named(Named::Enter) => Some(Binding::Custom(Msg::EnviaChat)),
+        Key::Named(Named::Escape | Named::Tab) => None,
+        Key::Named(Named::ArrowUp | Named::ArrowDown) if sugerindo => None,
+        Key::Named(Named::ArrowUp) if vazio => Some(Binding::Custom(Msg::EditaUltima)),
+        Key::Character("v" | "V") if k.modifiers.command() && !k.modifiers.alt() => {
+            Some(Binding::Custom(Msg::PedeColar))
+        }
+        _ => Binding::from_key_press(k),
+    }
 }

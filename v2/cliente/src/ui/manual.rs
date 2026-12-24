@@ -1,10 +1,11 @@
-//! Manual e guia de mecânicas do Lincast Chat.
+//! Manual e guia de mecânicas do Linchat.
 //!
 //! Documenta atalhos, comandos de chat, recursos de chamada, atividades e
 //! gerenciamento de sala, com suporte a busca em tempo real.
 
-use iced::widget::{Column, button, column, container, row, scrollable, space, text, text_input};
-use iced::{Alignment, Border, Color, Element, Length, Shadow, Vector};
+use crate::ui::fluido::{button, scrollable};
+use iced::widget::{Column, column, container, row, space, text, text_input};
+use iced::{Alignment, Border, Element, Length};
 
 use crate::tema::Cores;
 
@@ -35,8 +36,16 @@ pub const SECOES_MANUAL: &[SecaoManual] = &[
                 descricao: "Menciona um participante da sala — a mensagem ganha destaque visual e notificação.",
             },
             ItemManual {
-                titulo: "``` Código",
-                descricao: "Três crases criam bloco de código com formatação monoespaçada; crase simples destaca trechos no texto.",
+                titulo: "Formatação do Texto",
+                descricao: "**negrito**, *itálico*, __sublinhado__, ~~riscado~~, ||spoiler||, `código`, # título, > citação e - lista. Três crases abrem e fecham um bloco de código.",
+            },
+            ItemManual {
+                titulo: ":nome: (Emoji)",
+                descricao: "Digite dois-pontos e o começo do nome, em português ou inglês; setas escolhem, Tab ou Enter completa.",
+            },
+            ItemManual {
+                titulo: "Ctrl+K (Trocar de Conversa)",
+                descricao: "Digite parte do nome de um grupo ou amigo e aperte Enter para ir até lá.",
             },
             ItemManual {
                 titulo: "/rolar NdM+B",
@@ -48,7 +57,7 @@ pub const SECOES_MANUAL: &[SecaoManual] = &[
             },
             ItemManual {
                 titulo: "Ctrl+V / Arrastar Imagem",
-                descricao: "Cole imagens da área de transferência ou arraste arquivos para o chat (PNG, JPEG, GIF, WEBP até 5MB).",
+                descricao: "Cole imagens da área de transferência ou arraste arquivos para o chat.",
             },
             ItemManual {
                 titulo: "Ações da Mensagem",
@@ -145,10 +154,6 @@ pub const SECOES_MANUAL: &[SecaoManual] = &[
                 titulo: "Ícone da Sala",
                 descricao: "Defina um emoji ou ícone visual para identificar sua sala no cabeçalho e na lista de salas ativas.",
             },
-            ItemManual {
-                titulo: "Link de Convite",
-                descricao: "Compartilhe links no protocolo concord:// ou web; senhas são anexadas no fragmento sem vazamento na rede.",
-            },
         ],
     },
     SecaoManual {
@@ -230,9 +235,7 @@ pub fn modal_manual<'a, M: 'a + Clone>(
     ao_mudar_filtro: impl Fn(String) -> M + 'static,
     ao_fechar: M,
 ) -> Element<'a, M> {
-    let titulo = text("Manual do Usuário e Guia de Recursos")
-        .size(16)
-        .color(p.texto);
+    let titulo = text("Ajuda").size(20).font(crate::negrito()).color(p.texto);
 
     let btn_fechar = button(crate::ui::efeitos::ico(
         crate::icones::fechar(),
@@ -240,34 +243,17 @@ pub fn modal_manual<'a, M: 'a + Clone>(
         p.texto_fraco,
     ))
     .padding([4, 8])
-    .style(move |_, status| {
-        let bg = if status == button::Status::Hovered {
-            Some(p.lateral.into())
-        } else {
-            None
-        };
-        button::Style {
-            background: bg,
-            text_color: p.texto,
-            border: Border {
-                radius: 4.0.into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        }
-    })
+    .style(crate::tema::botao_icone(false, false))
     .on_press(ao_fechar.clone());
 
     let cabecalho =
         row![titulo, space().width(Length::Fill), btn_fechar,].align_y(Alignment::Center);
 
-    let campo_busca = text_input(
-        "Filtrar por palavra-chave (ex: som, tela, atalho, roleta)...",
-        filtro,
-    )
-    .on_input(ao_mudar_filtro)
-    .padding([7, 12])
-    .size(13);
+    let campo_busca = text_input("Buscar", filtro)
+        .on_input(ao_mudar_filtro)
+        .padding([9, 12])
+        .size(14)
+        .style(crate::tema::campo);
 
     let secoes = filtra_manual(filtro);
 
@@ -283,7 +269,10 @@ pub fn modal_manual<'a, M: 'a + Clone>(
     } else {
         let mut col = Column::new().spacing(14);
         for (nome_secao, itens) in secoes {
-            let titulo_secao = text(nome_secao).size(14).color(p.destaque);
+            let titulo_secao = text(nome_secao)
+                .size(15)
+                .font(crate::negrito())
+                .color(p.texto);
 
             let mut col_itens = Column::new().spacing(6);
             for item in itens {
@@ -310,7 +299,7 @@ pub fn modal_manual<'a, M: 'a + Clone>(
                     background: Some(p.lateral.into()),
                     border: Border {
                         color: p.borda,
-                        width: 1.0,
+                        width: 0.0,
                         radius: 6.0.into(),
                     },
                     ..Default::default()
@@ -325,66 +314,15 @@ pub fn modal_manual<'a, M: 'a + Clone>(
         .height(Length::FillPortion(1))
         .width(Length::Fill);
 
-    let rodape = row![
-        text("Dica: pressione Esc a qualquer momento para fechar")
-            .size(11)
-            .color(p.texto_fraco),
-        space().width(Length::Fill),
-        button(text("Entendi").size(12).color(p.texto))
-            .padding([6, 16])
-            .style(move |_, status| {
-                let bg = if status == button::Status::Hovered {
-                    p.borda
-                } else {
-                    p.lateral
-                };
-                button::Style {
-                    background: Some(bg.into()),
-                    text_color: p.texto,
-                    border: Border {
-                        color: p.borda,
-                        width: 1.0,
-                        radius: 6.0.into(),
-                    },
-                    ..Default::default()
-                }
-            })
-            .on_press(ao_fechar),
-    ]
-    .align_y(Alignment::Center);
-
-    let painel = container(
-        column![cabecalho, campo_busca, lista, rodape]
+    container(
+        column![cabecalho, campo_busca, lista]
             .spacing(12)
             .width(Length::Fixed(660.0))
             .height(Length::Fixed(560.0)),
     )
-    .padding(18)
-    .style(move |_| container::Style {
-        background: Some(p.elevado.into()),
-        border: Border {
-            color: p.destaque,
-            width: 1.5,
-            radius: 10.0.into(),
-        },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.6),
-            offset: Vector::new(0.0, 6.0),
-            blur_radius: 18.0,
-        },
-        ..Default::default()
-    });
-
-    container(painel)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Color::from_rgba(0.0, 0.0, 0.0, 0.65).into()),
-            ..Default::default()
-        })
-        .into()
+    .padding(20)
+    .style(crate::tema::flutuante)
+    .into()
 }
 
 #[cfg(test)]

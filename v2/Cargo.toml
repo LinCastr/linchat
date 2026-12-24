@@ -1,16 +1,18 @@
 # Workspace da v2. Tudo compila no mesmo `target/`, o que importa porque o
 # libwebrtc é pesado (compilar duas vezes seria minutos à toa) e porque o
-# `concord-audio` tem que sair na mesma pasta do app que o chama.
+# `linchat-audio` tem que sair na mesma pasta do app que o chama.
 [workspace]
 resolver = "3"
-members = ["cliente", "concord-audio", "prototipo-tela"]
+members = ["cliente", "linchat-audio", "prototipo-tela"]
 exclude = ["vendor"]
 
 # Local copies of libwebrtc/webrtc-sys with one addition: `RtcAudioTrack::set_volume`
-# (playout gain of a remote track, which the published crates do not expose).
+# (playout gain of a remote track, which the published crates do not expose), and
+# of smithay-clipboard, which hears about files dropped on the window.
 [patch.crates-io]
 libwebrtc = { path = "vendor/libwebrtc" }
 webrtc-sys = { path = "vendor/webrtc-sys" }
+smithay-clipboard = { path = "vendor/smithay-clipboard" }
 
 [profile.dev.package."*"]
 # Dependências otimizadas mesmo no build de desenvolvimento: codificar vídeo e

@@ -1,8 +1,9 @@
+use crate::ui::fluido::button;
 use crate::{Msg, PreviaCamera, fraco, icones, negrito, tema, ui};
 use iced::widget::{
-    Column, button, center, column, container, image, pick_list, row, space, stack, svg, text,
+    Column, center, column, container, image, pick_list, row, space, stack, svg, text,
 };
-use iced::{Alignment, Background, Border, Element, Length};
+use iced::{Alignment, Element, Length};
 
 /// Camera preview as a floating window (like "Compartilhar tela"): it opens
 /// over the call and never pushes the chat.
@@ -97,14 +98,6 @@ pub fn painel_previa_camera<'a>(prev: &'a PreviaCamera) -> Element<'a, Msg> {
     container(corpo)
         .padding(20)
         .width(520)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(c.lateral)),
-            border: Border {
-                color: c.borda,
-                width: 1.0,
-                radius: tema::RAIO_GRANDE.into(),
-            },
-            ..Default::default()
-        })
+        .style(tema::flutuante)
         .into()
 }

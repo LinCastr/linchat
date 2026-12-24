@@ -174,6 +174,10 @@ bool AudioDeviceController::enable_builtin_ns(bool enable) const {
   return adm_proxy_->EnableBuiltInNS(enable) == 0;
 }
 
+bool AudioDeviceController::revive_platform_adm() const {
+  return adm_proxy_->revive_platform_adm();
+}
+
 void AudioDeviceController::set_adm_recording_enabled(bool enabled) const {
   adm_proxy_->set_recording_enabled(enabled);
 }

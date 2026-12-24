@@ -87,6 +87,62 @@ namespace livekit_ffi {
 /// | Synthetic | NativeAudioSource | Internal task + FFI | Unity audio, agents |
 /// | Platform | Platform ADM mic | Platform ADM speakers | VoIP with AEC |
 ///
+// Linchat: what the platform microphone records passes here before WebRTC gets
+// it. Below the level set by `set_mic_gate` it becomes silence.
+class MicGate final : public webrtc::AudioTransport {
+ public:
+  void set_next(webrtc::AudioTransport* next) { next_ = next; }
+
+  // When the platform last delivered or asked for sound, in ms. 0: not since
+  // the stream was opened, so there is nothing to miss yet.
+  std::atomic<int64_t> recorded_at{0};
+  std::atomic<int64_t> played_at{0};
+
+  int32_t RecordedDataIsAvailable(const void* samples,
+                                  size_t frames,
+                                  size_t bytes_per_frame,
+                                  size_t channels,
+                                  uint32_t rate,
+                                  uint32_t delay_ms,
+                                  int32_t drift,
+                                  uint32_t mic_level,
+                                  bool key_pressed,
+                                  uint32_t& new_mic_level) override;
+  int32_t RecordedDataIsAvailable(const void* samples,
+                                  size_t frames,
+                                  size_t bytes_per_frame,
+                                  size_t channels,
+                                  uint32_t rate,
+                                  uint32_t delay_ms,
+                                  int32_t drift,
+                                  uint32_t mic_level,
+                                  bool key_pressed,
+                                  uint32_t& new_mic_level,
+                                  std::optional<int64_t> captured_ns) override;
+  int32_t NeedMorePlayData(size_t frames,
+                           size_t bytes_per_frame,
+                           size_t channels,
+                           uint32_t rate,
+                           void* samples,
+                           size_t& frames_out,
+                           int64_t* elapsed_ms,
+                           int64_t* ntp_ms) override;
+  void PullRenderData(int bits,
+                      int rate,
+                      size_t channels,
+                      size_t frames,
+                      void* data,
+                      int64_t* elapsed_ms,
+                      int64_t* ntp_ms) override;
+
+ private:
+  webrtc::AudioTransport* next_ = nullptr;
+  // Recording thread only.
+  std::vector<int16_t> gated_;
+  int open_for_ = 0;
+  float gain_ = 1.0f;
+};
+
 class AdmProxy : public webrtc::AudioDeviceModule {
  public:
   /// Must be constructed on the worker thread.
@@ -129,6 +185,11 @@ class AdmProxy : public webrtc::AudioDeviceModule {
   ///
   /// @note Only effective when Platform ADM is active.
   void set_recording_enabled(bool enabled);
+
+  // Linchat: opens the platform ADM again if its sound stopped (the sound
+  // server restarted, which it never recovers from). Call it now and then;
+  // true when it was opened again and the devices have to be chosen again.
+  bool revive_platform_adm();
   bool recording_enabled() const;
 
   /// Control whether playout goes through Platform ADM speakers.
@@ -298,6 +359,9 @@ class AdmProxy : public webrtc::AudioDeviceModule {
   // Audio transport callback (registered by WebRTC)
   webrtc::AudioTransport* audio_transport_ RTC_GUARDED_BY(worker_thread_) =
       nullptr;
+  MicGate mic_gate_;
+  // Times in a row `revive_platform_adm` opened it without hearing back.
+  int revivals_ RTC_GUARDED_BY(worker_thread_) = 0;
 
   // State tracking
   bool playing_ RTC_GUARDED_BY(worker_thread_) = false;

@@ -2,7 +2,8 @@
 
 use std::time::Instant;
 
-use iced::widget::{button, column, container, row, space, svg, text};
+use crate::ui::fluido::button;
+use iced::widget::{column, container, row, space, svg, text};
 use iced::{Alignment, Background, Border, Color, Element, Length};
 
 use crate::avisos::ToqueRecebido;
@@ -85,10 +86,14 @@ pub fn modal<'a>(
     let cartao = container(
         column![
             avatar,
-            text(destino).size(20).font(negrito()),
-            text(format!("{} está chamando…", t.quem_nome))
-                .size(14)
-                .style(fraco),
+            text(destino.clone()).size(20).font(negrito()),
+            text(if destino == t.quem_nome {
+                "Chamada recebida…".to_owned()
+            } else {
+                format!("{} está chamando…", t.quem_nome)
+            })
+            .size(14)
+            .style(fraco),
             row![
                 column![
                     botao(
@@ -119,25 +124,8 @@ pub fn modal<'a>(
     )
     .padding(28)
     .width(340)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(c.lateral)),
-        border: Border {
-            color: c.borda,
-            width: 1.0,
-            radius: tema::RAIO_GRANDE.into(),
-        },
-        ..Default::default()
-    });
-    container(cartao)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center)
-        .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.55))),
-            ..Default::default()
-        })
-        .into()
+    .style(tema::flutuante);
+    crate::ui::efeitos::janela("toque", cartao.into(), 0.55)
 }
 
 #[cfg(test)]

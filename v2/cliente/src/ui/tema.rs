@@ -1,214 +1,175 @@
-//! Seletor e modal de temas e aparência (U1).
-//!
-//! Direção visual: sóbrio, denso, hierarquia pelo texto, 3 chips de cores por tema,
-//! sem gradientes berrantes ou sombras coloridas.
+//! Theme picker: each theme is a small picture of the app in its own colors.
 
-use iced::alignment::Alignment;
-use iced::widget::{Column, Row, button, column, container, row, scrollable, space, svg, text};
-use iced::{Color, Element, Length};
+use iced::widget::{Row, column, container, row, space, stack, text};
+use iced::{Alignment, Background, Color, Element, Length};
 
-use crate::icones;
 use crate::tema::{self, InfoTema};
+use crate::ui::fluido::button;
+use crate::{icones, negrito};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TemaMsg {
     Selecionar(String),
-    #[allow(dead_code)]
-    Abrir,
-    #[allow(dead_code)]
-    Fechar,
     RecarregarWallust,
 }
 
-/// Renderiza um chip circular/arredondado de amostra de cor.
-pub fn chip_cor(cor: Color, tamanho: f32) -> Element<'static, TemaMsg> {
-    container(space().width(tamanho).height(tamanho))
+const LARG: f32 = 196.0;
+const ALT: f32 = 118.0;
+
+fn forma<'a>(larg: Length, alt: f32, raio: f32, cor: Color) -> Element<'a, TemaMsg> {
+    container(space())
+        .width(larg)
+        .height(alt)
         .style(move |_| container::Style {
-            background: Some(iced::Background::Color(cor)),
-            border: iced::Border {
-                color: iced::Color::from_rgba(1.0, 1.0, 1.0, 0.12),
-                width: 1.0,
-                radius: iced::border::Radius::from(3.0),
-            },
+            background: Some(Background::Color(cor)),
+            border: iced::border::rounded(raio),
             ..Default::default()
         })
         .into()
 }
 
-/// Renderiza a trinca de chips de um tema (fundo, elevado/superfície, destaque).
-pub fn amostra_chips(chips: &[Color; 3]) -> Element<'static, TemaMsg> {
+/// The app in miniature: conversations, a few messages and the text field.
+fn miniatura<'a>(t: &tema::Cores) -> Element<'a, TemaMsg> {
+    let fixo = Length::Fixed;
+    let conversa = |larg: f32, ativa: bool| {
+        container(
+            row![
+                forma(
+                    fixo(9.0),
+                    9.0,
+                    4.5,
+                    if ativa { t.destaque } else { t.texto_fraco }
+                ),
+                forma(
+                    fixo(larg),
+                    4.0,
+                    2.0,
+                    if ativa { t.texto } else { t.texto_fraco }
+                ),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+        )
+        .padding([3, 4])
+        .width(Length::Fill)
+        .style({
+            let forte = t.forte;
+            move |_| container::Style {
+                background: ativa.then_some(Background::Color(forte)),
+                border: iced::border::rounded(4),
+                ..Default::default()
+            }
+        })
+    };
+    let mensagem = |cor: Color, nome: f32, linha: f32| {
+        row![
+            forma(fixo(13.0), 13.0, 6.5, cor),
+            column![
+                forma(fixo(nome), 4.0, 2.0, t.texto),
+                forma(fixo(linha), 4.0, 2.0, t.texto_fraco),
+            ]
+            .spacing(4),
+        ]
+        .spacing(6)
+    };
+    let (lateral, fundo) = (t.lateral, t.fundo);
     row![
-        chip_cor(chips[0], 14.0),
-        chip_cor(chips[1], 14.0),
-        chip_cor(chips[2], 14.0),
+        container(
+            column![
+                conversa(22.0, false),
+                conversa(26.0, true),
+                conversa(18.0, false)
+            ]
+            .spacing(3),
+        )
+        .padding(6)
+        .width(56)
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(lateral)),
+            border: iced::border::rounded(iced::border::left(tema::RAIO)),
+            ..Default::default()
+        }),
+        container(
+            column![
+                mensagem(t.destaque, 30.0, 82.0),
+                mensagem(t.sucesso, 24.0, 58.0),
+                space().height(Length::Fill),
+                forma(Length::Fill, 13.0, 4.0, t.elevado),
+            ]
+            .spacing(9),
+        )
+        .padding(9)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(fundo)),
+            border: iced::border::rounded(iced::border::right(tema::RAIO)),
+            ..Default::default()
+        }),
     ]
-    .spacing(4)
-    .align_y(Alignment::Center)
     .into()
 }
 
-/// Linha de cartão de tema com nome, amostras e indicação de ativo.
-pub fn cartao_tema(info: &InfoTema, eh_ativo: bool) -> Element<'static, TemaMsg> {
+fn cartao<'a>(info: &InfoTema, ativo: bool) -> Element<'a, TemaMsg> {
     let c = tema::cores();
-    let id = info.id.clone();
-    let nome = info.nome.clone();
-    let eh_wallust = info.eh_wallust;
-    let chips = info.chips;
-
-    let mut info_col = Column::new().spacing(2);
-    info_col = info_col.push(text(nome).size(13).font(if eh_ativo {
-        crate::negrito()
-    } else {
-        crate::tema::FONTE
-    }));
-
-    if eh_wallust {
-        info_col = info_col.push(
-            text("Cores extraídas dinamicamente do wallpaper atual")
-                .size(11)
-                .style(crate::fraco),
-        );
-    }
-
-    let conteudo = row![
-        amostra_chips(&chips),
-        info_col.width(Length::Fill),
-        if eh_ativo {
-            text("Ativo").size(12).font(crate::negrito())
-        } else {
-            text("").size(12)
-        }
-    ]
-    .spacing(12)
-    .align_y(Alignment::Center)
-    .padding([8, 12]);
-
-    button(conteudo)
-        .width(Length::Fill)
-        .style(move |_, status| {
-            let fundo = if eh_ativo {
-                Some(iced::Background::Color(tema::mistura(
-                    c.fundo, c.destaque, 0.12,
-                )))
-            } else if status == button::Status::Hovered {
-                Some(iced::Background::Color(c.elevado))
-            } else {
-                Some(iced::Background::Color(c.fundo))
-            };
-
-            let cor_borda = if eh_ativo { c.destaque } else { c.borda };
-
-            button::Style {
-                background: fundo,
-                text_color: c.texto,
-                border: iced::Border {
-                    color: cor_borda,
-                    width: 1.0,
-                    radius: iced::border::Radius::from(6.0),
-                },
-                shadow: iced::Shadow::default(),
-                snap: true,
-            }
-        })
-        .on_press(TemaMsg::Selecionar(id))
-        .into()
-}
-
-/// Modal flutuante de seleção de temas.
-fn divisoria_horizontal<'a>() -> Element<'a, TemaMsg> {
-    container(space().height(1)).style(tema::divisoria).into()
-}
-
-pub fn modal_seletor_temas(tema_atual: &str) -> Element<'static, TemaMsg> {
-    let c = tema::cores();
-    let temas = tema::lista_temas();
-
-    let cabecalho = row![
-        svg(icones::paleta())
-            .width(18)
-            .height(18)
-            .style(tema::icone_cor(c.destaque)),
-        column![
-            text("Aparência e Temas").size(16).font(crate::negrito()),
-            text("Escolha uma paleta de cores ou use as cores do seu sistema via Wallust.")
-                .size(12)
-                .style(crate::fraco),
-        ]
-        .spacing(2)
-        .width(Length::Fill),
-        button(
-            svg(icones::fechar())
-                .width(16)
-                .height(16)
-                .style(tema::icone_cor(c.texto_fraco))
+    let marca: Element<'a, TemaMsg> = if ativo {
+        container(
+            container(crate::ui::efeitos::ico(
+                icones::check(),
+                13.0,
+                c.sobre_destaque,
+            ))
+            .center(22)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(c.destaque)),
+                border: iced::border::rounded(11),
+                ..Default::default()
+            }),
         )
-        .padding(4)
-        .style(tema::botao_secundario)
-        .on_press(TemaMsg::Fechar),
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center);
-
-    let mut lista_cartoes = Column::new().spacing(6);
-
-    for t in &temas {
-        let ativo = t.id == tema_atual;
-        lista_cartoes = lista_cartoes.push(cartao_tema(t, ativo));
-    }
-
-    let mut rodape = Row::new().spacing(8).align_y(Alignment::Center);
-
-    if tema::wallust_disponivel() {
-        rodape = rodape.push(
-            button(text("Recarregar cores do Wallust").size(12))
-                .padding([6, 12])
-                .style(tema::botao_secundario)
-                .on_press(TemaMsg::RecarregarWallust),
-        );
-    }
-
-    rodape = rodape.push(space().width(Length::Fill));
-    rodape = rodape.push(
-        button(text("Fechar").size(13))
-            .padding([6, 16])
-            .style(tema::botao_primario)
-            .on_press(TemaMsg::Fechar),
-    );
-
-    let corpo = column![
-        cabecalho,
-        divisoria_horizontal(),
-        scrollable(lista_cartoes)
-            .height(Length::Fixed(340.0))
-            .style(tema::rolagem),
-        divisoria_horizontal(),
-        rodape,
-    ]
-    .spacing(12)
-    .padding(16);
-
-    container(corpo)
-        .width(Length::Fixed(500.0))
-        .style(tema::painel_lateral)
+        .width(Length::Fill)
+        .align_x(Alignment::End)
+        .padding(6)
         .into()
+    } else {
+        space().into()
+    };
+    let nome = text(info.nome.clone())
+        .size(14)
+        .font(if ativo { negrito() } else { tema::FONTE });
+    column![
+        // The ring is drawn by the button around the picture: it does not move
+        // the layout when the theme is chosen.
+        button(stack![miniatura(&info.cores), marca])
+            .padding(3)
+            .width(LARG)
+            .height(ALT)
+            .style(move |_, st| button::Style {
+                background: None,
+                border: iced::Border {
+                    color: match (ativo, st) {
+                        (true, _) => c.destaque,
+                        (_, button::Status::Active) => c.forte,
+                        _ => c.texto_fraco,
+                    },
+                    width: 2.0,
+                    radius: (tema::RAIO + 3.0).into(),
+                },
+                ..Default::default()
+            })
+            .on_press(TemaMsg::Selecionar(info.id.clone())),
+        nome,
+    ]
+    .spacing(6)
+    .align_x(Alignment::Center)
+    .into()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn testa_instanciacao_modal_temas() {
-        let _modal = modal_seletor_temas("padrao");
+/// All the themes, three per line.
+pub fn grade<'a>(temas: &[InfoTema], atual: &str) -> Element<'a, TemaMsg> {
+    let mut linha = Row::new().spacing(14);
+    for t in temas {
+        linha = linha.push(cartao(t, t.id == atual));
     }
-
-    #[test]
-    fn testa_chips_amostra() {
-        let cores = [
-            tema::rgb(0x111111),
-            tema::rgb(0x222222),
-            tema::rgb(0x333333),
-        ];
-        let _elem = amostra_chips(&cores);
-    }
+    linha.wrap().vertical_spacing(16).into()
 }

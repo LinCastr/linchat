@@ -187,6 +187,13 @@ pub fn quadro_atual(url: &str) -> Option<Handle> {
     Some(a.quadro_em(agora_ms()).clone())
 }
 
+/// Frees the frames of the GIFs whose key passes.
+pub fn esquece(sai: impl Fn(&str) -> bool) {
+    if let Ok(mut m) = ANIMS.write() {
+        m.retain(|k, _| !sai(k));
+    }
+}
+
 /// O primeiro quadro já decodificado (mesmo tamanho dos que andam), para o GIF
 /// parado não pular de tamanho quando começa a andar.
 pub fn quadro_parado(url: &str) -> Option<Handle> {

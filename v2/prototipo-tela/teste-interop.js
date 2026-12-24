@@ -28,7 +28,7 @@ const http = require('http');
 
 const SERVIDOR = process.argv[2] || 'http://localhost:8099';
 const APP = process.argv[3] || 'jogofalso';
-const PROTO = path.join(__dirname, '..', 'target', 'debug', 'concord-proto');
+const PROTO = path.join(__dirname, '..', 'target', 'debug', 'linchat-prototipo');
 const PORTA_CDP = 9333;
 
 let falhas = 0;
@@ -55,7 +55,7 @@ const pegaJSON = (url) => new Promise((resolve, reject) => {
 });
 
 async function abrePagina(chromium) {
-  const perfil = fs.mkdtempSync(path.join(os.tmpdir(), 'concord-interop-'));
+  const perfil = fs.mkdtempSync(path.join(os.tmpdir(), 'linchat-interop-'));
   const nav = spawn(chromium, [
     '--headless', '--no-sandbox', '--mute-audio', '--disable-gpu',
     '--autoplay-policy=no-user-gesture-required',
@@ -169,7 +169,7 @@ async function cenario(chromium, nome, protoPrimeiro) {
     if (!protoPrimeiro) { await espera(1000); proto = sobeProto(sala); }
     const m = await mede(pagina.avalia);
     checa(m && m.estado === 'connected', 'a conexão WebRTC com o protótipo fica connected', JSON.stringify(m));
-    checa(m && m.telas.some(t => t.startsWith('concord-tela-')), 'a página classifica a stream como tela (screen-state chegou)', JSON.stringify(m && m.telas));
+    checa(m && m.telas.some(t => t.startsWith('linchat-tela-')), 'a página classifica a stream como tela (screen-state chegou)', JSON.stringify(m && m.telas));
     checa(m && !m.caixaDeVoz, 'a stream NÃO foi tomada como voz', '');
     checa(m && m.rms > 0.02, `o som do app chega com nível de verdade (RMS ${m ? m.rms.toFixed(3) : '-'})`, JSON.stringify(m));
     checa(m && Math.abs(m.pico - 440) < 10, `e é o som certo: pico em ${m ? m.pico.toFixed(0) : '-'} Hz (o app toca 440 Hz)`, '');

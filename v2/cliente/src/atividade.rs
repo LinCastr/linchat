@@ -314,14 +314,11 @@ pub fn eh_youtube_que_nao_e_musica(url: &str, arte: &str) -> bool {
             return true;
         }
     }
-    if arte.starts_with("http://i.ytimg.com/") || arte.starts_with("https://i.ytimg.com/") {
-        return true;
-    }
-    false
+    arte.starts_with("http://i.ytimg.com/") || arte.starts_with("https://i.ytimg.com/")
 }
 
 /// Pastas padrão de instalação da Steam no Linux.
-fn raizes_steam() -> Vec<PathBuf> {
+pub(crate) fn raizes_steam() -> Vec<PathBuf> {
     let mut raizes = Vec::new();
     if let Ok(home) = std::env::var("HOME") {
         let p_home = Path::new(&home);
@@ -365,7 +362,7 @@ fn bibliotecas_steam() -> Vec<PathBuf> {
 }
 
 /// Busca o nome do jogo a partir do appmanifest_<id>.acf.
-fn nome_do_app_steam(appid: &str) -> Option<String> {
+pub(crate) fn nome_do_app_steam(appid: &str) -> Option<String> {
     for lib in bibliotecas_steam() {
         let acf = lib.join(format!("steamapps/appmanifest_{appid}.acf"));
         if let Ok(conteudo) = fs::read_to_string(&acf) {
@@ -382,7 +379,7 @@ fn nome_do_app_steam(appid: &str) -> Option<String> {
 }
 
 /// Lê atalhos não-Steam do arquivo binário shortcuts.vdf da Steam.
-fn atalhos_nao_steam() -> HashMap<u32, String> {
+pub(crate) fn atalhos_nao_steam() -> HashMap<u32, String> {
     let mut mapa = HashMap::new();
     for raiz in raizes_steam() {
         let userdata = raiz.join("userdata");
@@ -455,7 +452,7 @@ pub fn appid_do_atalho(environ: &[u8]) -> Option<u32> {
 }
 
 /// Lê uma variável do ambiente NUL-delimited de `/proc/<pid>/environ`.
-fn variavel_do_ambiente(environ: &[u8], nome: &str) -> Option<String> {
+pub(crate) fn variavel_do_ambiente(environ: &[u8], nome: &str) -> Option<String> {
     let env_str = std::str::from_utf8(environ).ok()?;
     let prefixo = format!("{nome}=");
     for parte in env_str.split('\0') {
@@ -598,7 +595,7 @@ pub fn indice_de_jogos_nativos() -> (HashMap<String, String>, HashMap<String, St
 
 /// Se `caminho` é um script curto (`#!`), devolve os executáveis absolutos que ele chama
 /// (ex.: `/usr/bin/osu-lazer` chama `/opt/osu-lazer/osu.AppImage`), em minúsculas.
-fn executaveis_do_script(caminho: &str) -> Vec<String> {
+pub(crate) fn executaveis_do_script(caminho: &str) -> Vec<String> {
     let Ok(meta) = fs::metadata(caminho) else {
         return Vec::new();
     };
@@ -621,7 +618,7 @@ fn executaveis_do_script(caminho: &str) -> Vec<String> {
 }
 
 /// Interpretadores e envoltórios: nunca identificam um jogo sozinhos.
-const EXECUTORES_GENERICOS: &[&str] = &[
+pub(crate) const EXECUTORES_GENERICOS: &[&str] = &[
     "sh",
     "bash",
     "env",

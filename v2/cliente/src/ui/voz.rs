@@ -1,6 +1,7 @@
+use crate::ui::fluido::button;
 use crate::{Msg, icones, tema};
-use iced::widget::{button, container, row, svg, text};
-use iced::{Alignment, Element, Length};
+use iced::widget::{container, row, svg, text};
+use iced::{Alignment, Element};
 
 pub fn aviso_falando_no_mudo<'a>(mudo_forcado: bool) -> Element<'a, Msg> {
     let c = tema::cores();
@@ -8,7 +9,7 @@ pub fn aviso_falando_no_mudo<'a>(mudo_forcado: bool) -> Element<'a, Msg> {
         svg(icones::mic_off())
             .width(16)
             .height(16)
-            .style(tema::icone_cor(c.perigo)),
+            .style(tema::icone_cor(c.perigo_texto())),
         text(if mudo_forcado {
             "Você foi silenciado pelo dono da sala."
         } else {
@@ -32,15 +33,18 @@ pub fn aviso_falando_no_mudo<'a>(mudo_forcado: bool) -> Element<'a, Msg> {
     }
 
     container(conteudo)
-        .padding([8, 14])
-        .style(tema::aviso_erro)
-        .width(Length::Fill)
+        .padding([10, 14])
+        .style(tema::flutuante)
         .into()
 }
 
 pub fn aviso_eco<'a>() -> Element<'a, Msg> {
     let c = tema::cores();
     let conteudo = row![
+        svg(icones::alerta())
+            .width(16)
+            .height(16)
+            .style(tema::icone_cor(c.alerta)),
         text("O som da chamada parece estar voltando pelo seu microfone. Use fone de ouvido, ou abaixe o volume.")
             .size(13)
             .style(move |_| text::Style {
@@ -55,8 +59,7 @@ pub fn aviso_eco<'a>() -> Element<'a, Msg> {
     .align_y(Alignment::Center);
 
     container(conteudo)
-        .padding([8, 14])
-        .style(tema::aviso_alerta)
-        .width(Length::Fill)
+        .padding([10, 14])
+        .style(tema::flutuante)
         .into()
 }

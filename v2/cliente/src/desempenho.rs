@@ -1,5 +1,5 @@
 //! Opções de desempenho (como no Discord): reduzir animações e animar GIF só
-//! com o mouse em cima. Guardadas em `~/.config/lincast-chat/desempenho.json`
+//! com o mouse em cima. Guardadas em `~/.config/linchat/desempenho.json`
 //! e lidas de qualquer lugar do desenho por átomos globais, igual ao tema.
 
 use std::path::PathBuf;
@@ -39,7 +39,7 @@ pub fn aplica(c: ConfigDesempenho) {
 }
 
 fn arquivo() -> Option<PathBuf> {
-    let dir = directories::ProjectDirs::from("", "", "lincast-chat")?;
+    let dir = directories::ProjectDirs::from("", "", "linchat")?;
     Some(dir.config_dir().join("desempenho.json"))
 }
 

@@ -1,9 +1,8 @@
 //! Janela "Editar grupo" (C7): nome e ícone, em três passos.
 
-use iced::widget::{
-    Column, button, column, container, image, row, scrollable, space, stack, svg, text, text_input,
-};
-use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length};
+use crate::ui::fluido::{button, scrollable};
+use iced::widget::{Column, column, container, image, row, space, stack, svg, text, text_input};
+use iced::{Alignment, Background, Border, ContentFit, Element, Length};
 
 use crate::api::ItemGif;
 use crate::avisos::Conversa;
@@ -77,29 +76,11 @@ impl EstadoEditarGrupo {
 }
 
 fn cartao_modal<'a>(conteudo: Element<'a, Msg>) -> Element<'a, Msg> {
-    let c = tema::cores();
     let cartao = container(conteudo)
         .padding(20)
         .width(440)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(c.fundo)),
-            border: Border {
-                color: c.borda,
-                width: 1.0,
-                radius: tema::RAIO_GRANDE.into(),
-            },
-            ..Default::default()
-        });
-    container(cartao)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center)
-        .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.65))),
-            ..Default::default()
-        })
-        .into()
+        .style(tema::flutuante);
+    crate::ui::efeitos::janela_fechavel("editar-grupo", cartao.into(), 0.65, Msg::EditaGrupoCancela)
 }
 
 fn cabecalho<'a>(titulo: &'a str, voltar: Option<Msg>) -> Element<'a, Msg> {
@@ -232,14 +213,14 @@ pub fn modal<'a>(
             if let Some(e) = &est.erro {
                 col = col.push(text(e.clone()).size(13).style(texto_perigo));
             }
-            let salvar = button(text("Salvar").size(14))
+            let salvar = button(text("Salvar").size(14).width(Length::Fill).center())
                 .padding([8, 16])
                 .width(Length::FillPortion(1))
                 .style(tema::botao_primario)
                 .on_press_maybe((est.mudou() && !est.enviando).then_some(Msg::EditaGrupoSalva));
             col = col.push(
                 row![
-                    button(text("Cancelar").size(14))
+                    button(text("Cancelar").size(14).width(Length::Fill).center())
                         .padding([8, 16])
                         .width(Length::FillPortion(1))
                         .style(tema::botao_secundario)
@@ -356,12 +337,13 @@ pub fn modal<'a>(
                     "Escolher GIF",
                     Some(Msg::EditaGrupoPasso(Passo::MudarIcone))
                 ),
-                text_input("Buscar GIF", &est.busca_gif)
-                    .on_input(Msg::EditaGrupoBuscaInput)
-                    .on_submit(Msg::EditaGrupoBusca)
-                    .padding([8, 10])
-                    .size(14)
-                    .style(tema::campo),
+                crate::ui::efeitos::campo_de_busca(
+                    "busca-gif-grupo",
+                    "Buscar GIF",
+                    &est.busca_gif,
+                    Msg::EditaGrupoBuscaInput,
+                    Some(Msg::EditaGrupoBusca)
+                ),
                 estado,
                 container(scrollable(grade).style(tema::rolagem)).height(280),
             ]

@@ -30,6 +30,10 @@ impl Sub {
         }
     }
 
+    pub fn vazio(&self) -> bool {
+        self.texto.is_empty() && self.emoji.is_empty()
+    }
+
     pub fn de_pessoa(
         custom: Option<&StatusCustom>,
         atividade: Option<&Atividade>,
@@ -44,15 +48,10 @@ impl Sub {
         }
         if let Some(a) = atividade {
             if let Some(j) = &a.jogo {
-                let texto = if let Some(d) = j.desde.map(crate::ui::painel::tempo_de_jogo) {
-                    format!("{} · há {d}", j.nome)
-                } else {
-                    j.nome.clone()
-                };
                 return Self {
                     icone: Some(Icone::Jogo),
                     emoji: String::new(),
-                    texto,
+                    texto: j.nome.clone(),
                 };
             }
             if let Some(m) = &a.musica {
@@ -72,6 +71,23 @@ impl Sub {
 }
 
 /// Desenha a linha (ícone verde ou emoji, depois o texto numa linha só).
+/// Line under the name of somebody who is in a call.
+pub fn em_uma_chamada<'a>(rotulo: &'static str, tamanho: f32) -> Element<'a, Msg> {
+    let c = tema::cores();
+    row![
+        svg(icones::chamada())
+            .width(tamanho + 2.0)
+            .height(tamanho + 2.0)
+            .style(tema::icone_cor(c.sucesso_forte)),
+        crate::ui::uma_linha::uma_linha(rotulo)
+            .size(tamanho)
+            .color(c.texto_medio),
+    ]
+    .spacing(4)
+    .align_y(Alignment::Center)
+    .into()
+}
+
 pub fn sub_widget<'a>(sub: &Sub, tamanho: f32, cor: Color) -> Element<'a, Msg> {
     let c = tema::cores();
     let mut r = row![].spacing(5).align_y(Alignment::Center);
@@ -102,10 +118,9 @@ pub fn sub_widget<'a>(sub: &Sub, tamanho: f32, cor: Color) -> Element<'a, Msg> {
         None => {}
     }
     r.push(
-        text(sub.texto.clone())
+        crate::ui::uma_linha::uma_linha(sub.texto.clone())
             .size(tamanho)
-            .color(cor)
-            .wrapping(iced::widget::text::Wrapping::None),
+            .color(cor),
     )
     .into()
 }

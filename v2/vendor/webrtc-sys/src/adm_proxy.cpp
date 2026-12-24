@@ -16,11 +16,17 @@
 
 #include "livekit/adm_proxy.h"
 
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdlib>
+#include <optional>
 #include "api/audio/audio_device.h"
 #include "api/audio/create_audio_device_module.h"
 #include "api/make_ref_counted.h"
 #include "rtc_base/checks.h"
 #include "rtc_base/logging.h"
+#include "rtc_base/time_utils.h"
 
 #if defined(__ANDROID__)
 #include <jni.h>
@@ -29,6 +35,101 @@
 #endif
 
 namespace livekit_ffi {
+
+namespace {
+// 0 to 100, on the scale of the app's meter (square root of the peak). 0: off.
+std::atomic<float> g_mic_gate{0.0f};
+// Buffers (10 ms) that still pass after the voice falls below the level.
+constexpr int kGateHold = 30;
+constexpr int64_t kStalledMs = 2500;
+constexpr int kMaxRevivals = 10;
+}  // namespace
+
+void set_mic_gate(float level) {
+  g_mic_gate.store(level, std::memory_order_relaxed);
+}
+
+int32_t MicGate::RecordedDataIsAvailable(const void* samples,
+                                         size_t frames,
+                                         size_t bytes_per_frame,
+                                         size_t channels,
+                                         uint32_t rate,
+                                         uint32_t delay_ms,
+                                         int32_t drift,
+                                         uint32_t mic_level,
+                                         bool key_pressed,
+                                         uint32_t& new_mic_level) {
+  return RecordedDataIsAvailable(samples, frames, bytes_per_frame, channels,
+                                 rate, delay_ms, drift, mic_level, key_pressed,
+                                 new_mic_level, std::nullopt);
+}
+
+int32_t MicGate::RecordedDataIsAvailable(const void* samples,
+                                         size_t frames,
+                                         size_t bytes_per_frame,
+                                         size_t channels,
+                                         uint32_t rate,
+                                         uint32_t delay_ms,
+                                         int32_t drift,
+                                         uint32_t mic_level,
+                                         bool key_pressed,
+                                         uint32_t& new_mic_level,
+                                         std::optional<int64_t> captured_ns) {
+  recorded_at.store(webrtc::TimeMillis(), std::memory_order_relaxed);
+  const float threshold = g_mic_gate.load(std::memory_order_relaxed);
+  const size_t n = frames * channels;
+  if ((threshold > 0 || gain_ < 1.0f) && frames > 0 &&
+      bytes_per_frame == channels * sizeof(int16_t)) {
+    const auto* in = static_cast<const int16_t*>(samples);
+    int peak = 0;
+    for (size_t i = 0; i < n; ++i) {
+      peak = std::max(peak, std::abs(static_cast<int>(in[i])));
+    }
+    if (std::sqrt(peak / 32768.0f) * 100.0f >= threshold) {
+      open_for_ = kGateHold;
+    } else if (open_for_ > 0) {
+      --open_for_;
+    }
+    const float target = open_for_ > 0 ? 1.0f : 0.0f;
+    if (target < 1.0f || gain_ < 1.0f) {
+      // Across the buffer, or opening and closing would click.
+      const float step = (target - gain_) / frames;
+      gated_.resize(n);
+      for (size_t i = 0; i < n; ++i) {
+        gated_[i] = static_cast<int16_t>(in[i] * (gain_ + step * (i / channels)));
+      }
+      gain_ = target;
+      samples = gated_.data();
+    }
+  }
+  return next_->RecordedDataIsAvailable(
+      samples, frames, bytes_per_frame, channels, rate, delay_ms, drift,
+      mic_level, key_pressed, new_mic_level, captured_ns);
+}
+
+int32_t MicGate::NeedMorePlayData(size_t frames,
+                                  size_t bytes_per_frame,
+                                  size_t channels,
+                                  uint32_t rate,
+                                  void* samples,
+                                  size_t& frames_out,
+                                  int64_t* elapsed_ms,
+                                  int64_t* ntp_ms) {
+  played_at.store(webrtc::TimeMillis(), std::memory_order_relaxed);
+  return next_->NeedMorePlayData(frames, bytes_per_frame, channels, rate,
+                                 samples, frames_out, elapsed_ms, ntp_ms);
+}
+
+void MicGate::PullRenderData(int bits,
+                             int rate,
+                             size_t channels,
+                             size_t frames,
+                             void* data,
+                             int64_t* elapsed_ms,
+                             int64_t* ntp_ms) {
+  next_->PullRenderData(bits, rate, channels, frames, data, elapsed_ms, ntp_ms);
+}
+
 
 AdmProxy::AdmProxy(const webrtc::Environment& env, webrtc::Thread* worker_thread)
     : env_(env),
@@ -137,7 +238,7 @@ bool AdmProxy::EnsurePlatformAdmCreated() {
   // WebRTC registered its audio transport before the ADM existed,
   // pass it along so recorded audio actually reaches the pipeline
   if (audio_transport_) {
-    platform_adm_->RegisterAudioCallback(audio_transport_);
+    platform_adm_->RegisterAudioCallback(&mic_gate_);
   }
 
   // Re-apply any device selection made before the ADM existed
@@ -251,6 +352,46 @@ void AdmProxy::set_recording_enabled(bool enabled) {
   });
 }
 
+bool AdmProxy::revive_platform_adm() {
+  return RunOnWorker([this] {
+    RTC_DCHECK_RUN_ON(worker_thread_);
+    if (platform_adm_ref_count_ <= 0) return false;
+    const int64_t now = webrtc::TimeMillis();
+    auto stalled = [now](const std::atomic<int64_t>& at) {
+      const int64_t t = at.load(std::memory_order_relaxed);
+      return t != 0 && now - t > kStalledMs;
+    };
+    const bool plays = playing_ && playout_enabled_;
+    const bool records = recording_ && recording_enabled_;
+    if (platform_adm_ && !(plays && stalled(mic_gate_.played_at)) &&
+        !(records && stalled(mic_gate_.recorded_at))) {
+      revivals_ = 0;
+      return false;
+    }
+    // Without this a machine with no microphone would restart it forever.
+    if (revivals_ >= kMaxRevivals) return false;
+    ++revivals_;
+    RTC_LOG(LS_ERROR) << "AdmProxy: the platform sound stopped, opening it again";
+    if (platform_adm_) {
+      platform_adm_->StopPlayout();
+      platform_adm_->StopRecording();
+      platform_adm_->Terminate();
+      platform_adm_ = nullptr;
+    }
+    // Fails while the server is still down; the next call tries again.
+    if (!EnsurePlatformAdmCreated()) return false;
+    if (plays) {
+      platform_adm_->InitPlayout();
+      platform_adm_->StartPlayout();
+    }
+    if (records) {
+      platform_adm_->InitRecording();
+      platform_adm_->StartRecording();
+    }
+    return true;
+  });
+}
+
 bool AdmProxy::recording_enabled() const {
   return RunOnWorker([this] {
     RTC_DCHECK_RUN_ON(worker_thread_);
@@ -314,9 +455,10 @@ void AdmProxy::SwitchRecordingAdm() {
   if (adm) {
     adm->InitRecording();
     adm->StartRecording();
-  } else {
-    recording_ = false;
   }
+  // recording_ keeps what WebRTC asked for even without a recording ADM: it
+  // does not ask again, so forgetting it here left the microphone silent for
+  // the rest of the call once recording was enabled back.
 }
 
 // =============================================================================
@@ -338,13 +480,16 @@ int32_t AdmProxy::RegisterAudioCallback(webrtc::AudioTransport* transport) {
   return RunOnWorker([this, transport] {
     RTC_DCHECK_RUN_ON(worker_thread_);
     audio_transport_ = transport;
+    if (transport) {
+      mic_gate_.set_next(transport);
+    }
 
     // Register with both ADMs so they're ready when we switch modes
     if (synthetic_adm_) {
       synthetic_adm_->RegisterAudioCallback(transport);
     }
     if (platform_adm_) {
-      platform_adm_->RegisterAudioCallback(transport);
+      platform_adm_->RegisterAudioCallback(transport ? &mic_gate_ : nullptr);
     }
     return 0;
   });
@@ -356,18 +501,12 @@ int32_t AdmProxy::Init() {
 }
 
 int32_t AdmProxy::Terminate() {
-  return RunOnWorker([this] {
-    RTC_DCHECK_RUN_ON(worker_thread_);
-    int32_t result = 0;
-    if (synthetic_adm_) {
-      result = synthetic_adm_->Terminate();
-    }
-    if (platform_adm_) {
-      int32_t platform_result = platform_adm_->Terminate();
-      if (result == 0) result = platform_result;
-    }
-    return result;
-  });
+  // WebRTC calls this when the last peer connection closes and Init() when the
+  // next one opens. The sub ADMs stay initialized until the destructor: ending
+  // them here left every later call of the same factory without any sound.
+  int32_t playout = StopPlayout();
+  int32_t recording = StopRecording();
+  return playout != 0 ? playout : recording;
 }
 
 bool AdmProxy::Initialized() const {
@@ -529,6 +668,7 @@ int32_t AdmProxy::StartPlayout() {
   return RunOnWorker([this] {
     RTC_DCHECK_RUN_ON(worker_thread_);
     playing_ = true;
+    mic_gate_.played_at = 0;
 
     if (IsPlatformPlayoutActive()) {
       return platform_adm_->StartPlayout();
@@ -570,12 +710,14 @@ bool AdmProxy::Playing() const {
 int32_t AdmProxy::StartRecording() {
   return RunOnWorker([this] {
     RTC_DCHECK_RUN_ON(worker_thread_);
+    // Set before the check: enabling recording later starts it (SwitchRecordingAdm).
+    recording_ = true;
+    mic_gate_.recorded_at = 0;
     auto* adm = RecordingAdm();
     if (!adm) {
       // Recording not available - return success to avoid breaking WebRTC
       return 0;
     }
-    recording_ = true;
     return adm->StartRecording();
   });
 }

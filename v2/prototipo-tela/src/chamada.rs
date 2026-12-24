@@ -140,10 +140,10 @@ pub async fn roda(cfg: Config, midia: Midia) -> Result<()> {
     let fabrica = PeerConnectionFactory::default();
     let trilha_video = midia
         .video
-        .map(|v| fabrica.create_video_track("concord-tela-video", v));
+        .map(|v| fabrica.create_video_track("linchat-tela-video", v));
     let trilha_audio = midia
         .audio
-        .map(|a| fabrica.create_audio_track("concord-tela-audio", a));
+        .map(|a| fabrica.create_audio_track("linchat-tela-audio", a));
 
     let url = url_do_ws(&cfg.servidor);
     log::info!("[ws] conectando em {url}");
@@ -204,7 +204,7 @@ pub async fn roda(cfg: Config, midia: Midia) -> Result<()> {
         rtc,
         trilha_video,
         trilha_audio,
-        id_stream: format!("concord-tela-{:08x}", rand_u32()),
+        id_stream: format!("linchat-tela-{:08x}", rand_u32()),
         meu_id: String::new(),
         espectadores: HashMap::new(),
         pares: HashMap::new(),

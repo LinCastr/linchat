@@ -57,7 +57,7 @@ class AudioTrack : public MediaStreamTrack {
   void add_sink(const std::shared_ptr<NativeAudioSink>& sink) const;
   void remove_sink(const std::shared_ptr<NativeAudioSink>& sink) const;
 
-  // Lincast: playout gain of a remote track (0.0 to 10.0).
+  // Linchat: playout gain of a remote track (0.0 to 10.0).
   void set_volume(double volume) const;
 
  private:

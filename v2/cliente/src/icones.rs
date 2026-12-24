@@ -1,5 +1,5 @@
 //! Ícones do app, embutidos no binário, cor herdada do estilo — nada de emoji
-//! fazendo papel de ícone (AGENTS.md, seção 9).
+//! fazendo papel de ícone.
 //!
 //! Os de uso constante (barra superior, barra da chamada, rodapé, campo de
 //! mensagem) são preenchidos: Material Symbols Rounded, variante "fill"
@@ -20,6 +20,9 @@ macro_rules! icones {
 }
 
 icones! {
+    gancho => "gancho",
+    ajuda => "ms-help",
+    compartilha => "share",
     mic => "ms-mic",
     mic_off => "ms-mic-off",
     fone => "ms-headphones",
@@ -59,12 +62,15 @@ icones! {
     musica => "ms-music-note",
     lapis => "pencil",
     usuario_mais => "ms-person-add",
+    usuario_ok => "user-check",
     seta_baixo => "chevron-down",
     maximizar => "maximize",
     expandir => "expand",
     minimizar => "minimize",
     reticencias => "ms-more-horiz",
     mensagem => "message-square",
+    balao => "balao",
+    tres_pontos => "tres-pontos",
     arquivo => "file",
     grafico => "chart-no-axes-column",
     esquerda => "chevron-left",
@@ -88,6 +94,7 @@ icones! {
     imagem => "image",
     baixar => "download",
     controle => "gamepad-2",
+    teclado => "ms-keyboard",
     pessoa_redonda => "user-round",
     camera_foto => "camera",
     imagem_sobe => "image-up",
@@ -111,11 +118,35 @@ icones! {
     microfone_voz => "mic-vocal",
     volume_baixo => "volume-1",
     link_externo => "external-link",
+    play => "play",
     editar_quadrado => "square-pen",
     grade_3x3 => "grid-3x3",
     menos => "minus",
     dedo => "pointer",
     quadrado => "square",
-    atividades => "ms-rocket-launch",
+    atividades => "apps",
+    loja => "loja",
     mais_circulo => "ms-add-circle",
+    conta => "ms-account-circle",
+    aparencia => "ms-palette",
+    notificacoes => "ms-notifications",
+    computador => "ms-computer",
+    jogos => "ms-sports-esports",
+    deslogar => "ms-logout",
+    apaga_letra => "ms-backspace",
+    bandeira => "flag",
+    vira => "arrow-up-down",
+    primeiro => "chevrons-left",
+    ultimo => "chevrons-right",
+    meio => "half",
+    cavalo => "knight",
+    arroba => "at-sign",
+    folha => "leaf",
+    talheres => "utensils",
+    aviao => "plane",
+    lampada => "lightbulb",
+    coracao => "heart",
+    zoom_mais => "zoom-in",
+    zoom_menos => "zoom-out",
+    em_alta => "trending-up",
 }

@@ -1,6 +1,7 @@
 use crate::sala::Pessoa;
+use crate::ui::fluido::button;
 use crate::{Msg, icones, tema};
-use iced::widget::{button, row, slider, svg, text};
+use iced::widget::{row, slider, svg, text};
 use iced::{Alignment, Element, Length};
 
 // Sem consumidor até o menu de contexto (C5) e o palco da chamada (C8).
@@ -17,7 +18,11 @@ pub fn controle_volume_participante<'a>(p: &'a Pessoa) -> Element<'a, Msg> {
         })
         .width(13)
         .height(13)
-        .style(tema::icone_cor(if mudo { c.perigo } else { c.texto_fraco })),
+        .style(tema::icone_cor(if mudo {
+            c.perigo_texto()
+        } else {
+            c.texto_fraco
+        })),
     )
     .padding(2)
     .style(tema::botao_secundario)
@@ -61,7 +66,11 @@ pub fn controle_volume_video<'a>(
         })
         .width(14)
         .height(14)
-        .style(tema::icone_cor(if mudo { c.perigo } else { c.texto_fraco })),
+        .style(tema::icone_cor(if mudo {
+            c.perigo_texto()
+        } else {
+            c.texto_fraco
+        })),
     )
     .padding(3)
     .style(tema::botao_secundario)

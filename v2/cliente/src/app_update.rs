@@ -3,7 +3,18 @@
 use super::*;
 
 impl App {
+    fn nome_do_grupo(&self, id: &str) -> String {
+        let conversa = self.avisos.conversas.iter().find(|c| c.id == id);
+        conversa.map(|c| c.nome.clone()).unwrap_or_default()
+    }
+
     pub(crate) fn atualiza(&mut self, msg: Msg) -> Task<Msg> {
+        if let Some(t) = self.usa_trocador(&msg) {
+            return t;
+        }
+        if let Some(t) = self.usa_sugestoes(&msg) {
+            return t;
+        }
         // Posição do mouse e tamanho da janela: os menus abrem no lugar certo.
         if let Msg::EventoIced(ev) = &msg {
             match ev {
@@ -25,9 +36,20 @@ impl App {
                         self.prefs_conversas.salva();
                     }
                 }
-                iced::Event::Window(iced::window::Event::Resized(tam)) => self.janela = *tam,
+                iced::Event::Window(iced::window::Event::Resized(tam)) => {
+                    self.janela = *tam;
+                    anim::janela_mudou();
+                }
                 iced::Event::Window(iced::window::Event::Focused) => self.janela_focada = true,
-                iced::Event::Window(iced::window::Event::Unfocused) => self.janela_focada = false,
+                iced::Event::Window(iced::window::Event::Unfocused) => {
+                    self.janela_focada = false;
+                    // The key release will not reach us: do not leave the mic open.
+                    if let Some(ca) = &mut self.chamada_ativa
+                        && std::mem::take(&mut ca.ptt_transmitindo)
+                    {
+                        ca.manda(sala::Comando::PttTransmitindo(false));
+                    }
+                }
                 _ => {}
             }
             self.sincroniza_conversa_ativa();
@@ -38,6 +60,13 @@ impl App {
         }
         match msg {
             Msg::ImagemBaixada { url, bytes } => avatar::guarda(&url, bytes),
+            Msg::PreviaDeLink { url, previa } => {
+                if let Some(u) = ui::previa_link::guarda(url, previa)
+                    && avatar::precisa_baixar(&u)
+                {
+                    return baixa_imagem_de_perfil(self.srv.clone(), self.token.clone(), u);
+                }
+            }
             Msg::Avisos(ev) => {
                 if let avisos::Evento::Pronto(tx) = &ev {
                     self.avisos_cmd = Some(tx.clone());
@@ -50,6 +79,7 @@ impl App {
                     Task::none()
                 };
                 self.avisos.meu_usuario = self.eu.as_ref().and_then(|e| e.usuario.clone());
+                self.avisos.uid_da_sessao = self.eu.as_ref().and_then(|e| e.uid.clone());
                 self.sincroniza_conversa_ativa();
                 // Mensagem nova numa conversa fechada traz ela de volta à lista.
                 if let avisos::Evento::Mensagem { conversa, sys, .. } = &ev
@@ -58,16 +88,39 @@ impl App {
                 {
                     self.prefs_conversas.salva();
                 }
-                let havia_toque = !self.avisos.toques.is_empty();
+                let tocavam: Vec<String> = self
+                    .avisos
+                    .toques
+                    .iter()
+                    .map(|t| t.conversa.clone())
+                    .collect();
+                let havia_toque = !tocavam.is_empty();
                 self.avisos.aplica(&ev);
+                for id in tocavam {
+                    if !self.avisos.toques.iter().any(|t| t.conversa == id) {
+                        notifica::retira(notifica::Alvo::Toque(id));
+                    }
+                }
                 self.notifica_mensagem(&ev);
+                if let avisos::Evento::Xadrez(p) = ev {
+                    return self.xadrez_mudou(*p);
+                }
                 // Toque: som em laço enquanto houver, e um aviso do sistema
                 // quando a janela não está à vista.
-                if !self.deve_tocar() {
+                let devido = self
+                    .toque_devido()
+                    .filter(|_| self.prefs_conversas.som_do_toque);
+                if self.toque_sonoro.as_ref().map(|t| t.qual) != devido {
+                    // The old one stops before the new one starts.
                     self.toque_sonoro = None;
-                } else if self.toque_sonoro.is_none() && self.prefs_conversas.som_do_toque {
-                    self.toque_sonoro =
-                        Some(som::ToqueSonoro::inicia(self.prefs_conversas.volume_toque));
+                    self.toque_sonoro = devido.map(|qual| {
+                        som::ToqueSonoro::inicia(
+                            qual,
+                            self.prefs_conversas.melodia,
+                            self.prefs_conversas.volume_toque,
+                            false,
+                        )
+                    });
                 }
                 if !havia_toque
                     && !self.janela_focada
@@ -82,13 +135,40 @@ impl App {
                             nome_da_conversa(c, self.eu.as_ref().and_then(|e| e.usuario.as_deref()))
                         })
                         .unwrap_or_else(|| "Conversa".into());
-                    ui::chat::dispara_notificacao_desktop(
-                        &format!("{} está chamando", t.quem_nome),
-                        &destino,
-                        "critical",
-                    );
+                    notifica::mostra(notifica::Notificacao {
+                        titulo: format!("{} está chamando", t.quem_nome),
+                        // A direct call has the person's name already.
+                        corpo: if destino == t.quem_nome {
+                            "Chamada de voz".into()
+                        } else {
+                            destino
+                        },
+                        foto: self.foto_de(&t.quem_uid),
+                        alvo: notifica::Alvo::Toque(t.conversa.clone()),
+                        discreta: false,
+                    });
+                }
+                if let avisos::Evento::Amizade { caso, nome } = &ev {
+                    self.notifica_amizade(caso, nome);
+                }
+                if matches!(
+                    ev,
+                    avisos::Evento::Amizade { .. } | avisos::Evento::Conectado
+                ) {
+                    return Task::batch([cosmeticos, Task::done(Msg::CarregaAmigos)]);
+                }
+                // The friends list shows it now, not at the next periodic load.
+                if matches!(ev, avisos::Evento::StatusAmigo { .. })
+                    && matches!(self.tela, Tela::Salas(_))
+                {
+                    return Task::batch([cosmeticos, Task::done(Msg::CarregaAmigos)]);
                 }
                 return cosmeticos;
+            }
+            Msg::TocaRetorno(r) => {
+                if self.prefs_conversas.sons_de_retorno {
+                    som::toca_retorno(r, self.prefs_conversas.volume_efeitos);
+                }
             }
             Msg::Sessao(Ok(Some(eu))) => {
                 self.eu = Some(eu);
@@ -101,12 +181,22 @@ impl App {
                 self.token = None;
                 api::salva_sessao(None);
                 self.tela = Tela::Login(Login::default());
+                return iced::widget::operation::focus(CAMPO_USUARIO);
             }
             Msg::Sessao(Err(e)) => {
-                self.tela = Tela::Login(Login {
-                    erro: Some(format!("Não consegui falar com o servidor: {e}")),
-                    ..Default::default()
-                });
+                // Opened before the network (start with the system) or the server
+                // is restarting: the session is still good, so keep trying.
+                log::warn!("sem resposta do servidor ao abrir: {e}");
+                self.tela = Tela::Carregando { sem_conexao: true };
+                return Task::perform(
+                    tokio::time::sleep(std::time::Duration::from_secs(3)),
+                    |_| Msg::TentaSessao,
+                );
+            }
+            Msg::TentaSessao => {
+                if let Some(t) = &self.token {
+                    return pede_sessao(&self.srv, t);
+                }
             }
 
             Msg::Usuario(v) => {
@@ -123,6 +213,7 @@ impl App {
                 if let Tela::Login(l) = &mut self.tela {
                     l.criando = !l.criando;
                     l.erro = None;
+                    return iced::widget::operation::focus(CAMPO_USUARIO);
                 }
             }
             Msg::Entrar => {
@@ -146,12 +237,9 @@ impl App {
             }
             Msg::Entrou(Ok(token)) => {
                 api::salva_sessao(Some(&token));
-                self.token = Some(token.clone());
-                let srv = self.srv.clone();
-                return em_segundo_plano(
-                    move || api::eu(&srv, &token).map_err(|e| format!("{e:#}")),
-                    Msg::Sessao,
-                );
+                let tarefa = pede_sessao(&self.srv, &token);
+                self.token = Some(token);
+                return tarefa;
             }
             Msg::Entrou(Err(e)) => {
                 if let Tela::Login(l) = &mut self.tela {
@@ -161,6 +249,7 @@ impl App {
             }
 
             Msg::AbreSala(id) => {
+                self.trocador = None;
                 let id = id.trim().to_string();
                 if id.is_empty() {
                     return Task::none();
@@ -172,23 +261,21 @@ impl App {
                     .is_some_and(|c| c.entrada.sala == id)
                 {
                     self.avisos.marca_lida(&id);
-                    self.tela = Tela::Sala(self.chamada_ativa.take().unwrap());
-                    self.atualiza_bandeja();
-                    return Task::none();
+                    self.ligar_ao_abrir = None;
+                    let mensagens = self.chamada_para_a_frente();
+                    ui::efeitos::trocou("conversa");
+                    return Task::batch([
+                        mensagens,
+                        self.pede_previa_da_conversa(),
+                        iced::widget::operation::focus("chat-rascunho-input"),
+                    ]);
                 }
                 if let Tela::Sala(s) = &mut self.tela {
                     if s.entrada.sala == id {
                         return Task::none();
                     }
                     if s.na_chamada {
-                        let s = match std::mem::replace(
-                            &mut self.tela,
-                            Tela::Salas(Salas::default()),
-                        ) {
-                            Tela::Sala(s) => s,
-                            _ => unreachable!(),
-                        };
-                        self.chamada_ativa = Some(s);
+                        self.chamada_para_o_fundo();
                     }
                 }
                 let Some(token) = self.token.clone() else {
@@ -204,14 +291,19 @@ impl App {
                     .map(|c| nome_da_conversa(c, meu_usuario.as_deref()))
                     .or_else(|| self.titulos_extra.get(&id).cloned())
                     .unwrap_or_else(|| "Conversa".to_string());
+                let rascunho = self.rascunhos.get(&id).cloned().unwrap_or_default();
                 let novas = self.avisos.nao_lidas.get(&id).map_or(0, |n| *n as usize);
                 self.avisos.marca_lida(&id);
                 self.tela = Tela::Sala(Box::new(SalaAberta {
                     titulo,
                     painel_direito_aberto: true,
-                    fixadas_ativas: true,
+                    painel_direito_por_cima: false,
                     painel: None,
                     wordle: None,
+                    xadrez: None,
+                    praca: None,
+                    xadrez_ajustes: false,
+                    no_xadrez: false,
                     wordle_grupo: Default::default(),
                     chamada_desde: None,
                     entrada: sala::Entrada {
@@ -225,12 +317,16 @@ impl App {
                     meu_id: String::new(),
                     pessoas: Vec::new(),
                     mensagens: Vec::new(),
+                    historico_chegou: false,
+                    enviando: Vec::new(),
+                    historico: Default::default(),
                     imagens: HashMap::new(),
                     selecionaveis: HashMap::new(),
+                    blocos: HashMap::new(),
                     altura_palco: self.prefs_conversas.altura_palco.map(|h| h as f32),
                     altura_palco_medida: 0.0,
                     arrasto_palco: None,
-                    rascunho: String::new(),
+                    rascunho,
                     na_chamada: false,
                     mudo: false,
                     surdo: false,
@@ -244,44 +340,38 @@ impl App {
                     capturando_ptt: false,
                     ptt_transmitindo: false,
                     portal_global_ativo: false,
-                    painel_audio: None,
                     popup_voz_aberto: false,
-                    nivel_mic_atual: 0.0,
+                    campo: Default::default(),
                     falando_no_mudo: false,
                     aviso_eco: false,
                     mudo_forcado: false,
-                    modo_video: ui::video::ModoVideo::Grade,
                     video_fixado: None,
                     previa_propria_oculta: false,
                     cursor_pos: iced::Point::ORIGIN,
                     painel_ancora: iced::Point::ORIGIN,
                     video_em_tela_cheia: None,
+                    video_solto: None,
                     tela_cheia_exclusiva: false,
                     assistindo: std::collections::HashSet::new(),
                     espectadores_da_tela: std::collections::HashSet::new(),
                     ultimo_movimento: std::time::Instant::now(),
-                    ultimo_falante: None,
-                    imagem_pendente: None,
+                    imagens_pendentes: Vec::new(),
                     meu_uid: None,
                     editando: None,
                     resposta_pendente: None,
                     seletor_reacao: None,
-                    mensagem_fixada: None,
+                    fixadas: Vec::new(),
                     digitando_remotos: HashMap::new(),
                     digitando_anunciado: false,
+                    sugestao: 0,
+                    sugestoes_fechadas: false,
                     ultimo_input_chat: None,
                     gif_ativo: self.eu.as_ref().map(|e| e.gif_ativo).unwrap_or(true),
-                    busca_gif: String::new(),
-                    busca_emoji: String::new(),
-                    buscando_gif: false,
-                    erro_gif: None,
-                    resultados_gif: Vec::new(),
-                    previas_gif: HashMap::new(),
+                    seletor: Default::default(),
                     sussurro_alvos: Vec::new(),
                     erro_sussurro: None,
-                    busca_chat_aberta: false,
                     busca_chat: String::new(),
-                    janela_focada: true,
+                    janela_focada: self.janela_focada,
                     nao_lidas: 0,
                     novas_ao_abrir: novas,
                     primeira_nao_lida_id: None,
@@ -289,17 +379,30 @@ impl App {
                     reacoes_flutuantes: Vec::new(),
                     aviso_cutucada: None,
                     id_reacao_seq: 0,
-                    soundboard: ui::soundboard::EstadoSoundboard::default(),
+                    soundboard: ui::soundboard::EstadoSoundboard {
+                        mudo_global: self.prefs_conversas.soundboard_mudo,
+                        ..Default::default()
+                    },
                     ultimo_som_tocado: None,
                     quadro: ui::quadro::EstadoQuadro::default(),
                     roletas: ui::roleta::EstadoRoletas::default(),
                     criador_enquete: ui::enquete::EstadoCriadorEnquete::default(),
+                    votando: Default::default(),
                     densidade: self.densidade,
                 }));
+                return Task::batch([
+                    self.pede_previa_da_conversa(),
+                    iced::widget::operation::focus("chat-rascunho-input"),
+                ]);
             }
             Msg::Deslogar => {
                 self.modal_config = None;
                 self.editar_perfil_janela = false;
+                self.rascunhos.clear();
+                self.avisos = Default::default();
+                self.toque_sonoro = None;
+                ui::envio::cancela_tudo();
+                self.amigos_cache = None;
                 if let Some(ca) = self.chamada_ativa.take() {
                     ca.manda(sala::Comando::SairDaChamada);
                 }
@@ -310,6 +413,7 @@ impl App {
                 api::salva_sessao(None);
                 self.eu = None;
                 self.tela = Tela::Login(Login::default());
+                return iced::widget::operation::focus(CAMPO_USUARIO);
             }
 
             Msg::Hover(id, dentro) => anim::hover(&id, dentro),
@@ -348,6 +452,15 @@ impl App {
                             Msg::GrupoAlterado,
                         );
                     }
+                    Some(ui::confirmacao::TipoConfirmacao::SairGrupo { id, .. }) => {
+                        return Task::done(Msg::SaiDoGrupo(id));
+                    }
+                    Some(ui::confirmacao::TipoConfirmacao::DesfazerAmizade { uid, .. }) => {
+                        return Task::done(Msg::RemoveAmigo(uid));
+                    }
+                    Some(ui::confirmacao::TipoConfirmacao::FixarMensagem { id }) => {
+                        return Task::done(Msg::FixaChat(id));
+                    }
                     None => {}
                 }
             }
@@ -379,7 +492,7 @@ impl App {
                     // processo reaberto depois da troca não tenta de novo).
                     if !self.tentou_auto
                         && !self.atualizando
-                        && std::env::var_os("LINCAST_ATUALIZADO").is_none()
+                        && std::env::var_os("LINCHAT_ATUALIZADO").is_none()
                     {
                         self.tentou_auto = true;
                         return Task::done(Msg::InstalaAtualizacao);
@@ -429,8 +542,7 @@ impl App {
                 match res {
                     Ok(versao) => {
                         self.atualizacao = None;
-                        let em_chamada = matches!(&self.tela, Tela::Sala(s) if s.na_chamada);
-                        if em_chamada {
+                        if self.em_chamada() {
                             self.atualizacao_status = Some(format!(
                                 "Atualizado para a v{versao}. Feche e abra o app quando terminar a chamada."
                             ));
@@ -466,42 +578,22 @@ impl App {
             }
             Msg::AcaoBandeja(acao) => match acao {
                 ui::bandeja::AcaoBandeja::RestaurarJanela => {
-                    return iced::window::latest().and_then(|id| {
-                        Task::batch([
-                            iced::window::minimize(id, false),
-                            iced::window::gain_focus(id),
-                        ])
-                    });
+                    return self.traz_janela();
                 }
                 ui::bandeja::AcaoBandeja::AlternarMudo => {
-                    if let Tela::Sala(_) = &self.tela {
-                        return Task::done(Msg::AlternaMudo);
-                    }
+                    return Task::done(Msg::AlternaMudo);
                 }
                 ui::bandeja::AcaoBandeja::AlternarMinimizarParaBandeja => {
                     return Task::done(Msg::AlternaMinimizarParaBandeja);
                 }
                 ui::bandeja::AcaoBandeja::Sair => {
-                    let em_chamada = if let Tela::Sala(s) = &self.tela {
-                        if s.na_chamada {
-                            Some(s.titulo.clone())
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
+                    let em_chamada = self.titulo_da_chamada();
                     if let Some(sala) = em_chamada {
                         self.modal_confirmacao =
                             Some(ui::confirmacao::TipoConfirmacao::FecharAplicativo {
                                 sala: Some(sala),
                             });
-                        return iced::window::latest().and_then(|id| {
-                            Task::batch([
-                                iced::window::minimize(id, false),
-                                iced::window::gain_focus(id),
-                            ])
-                        });
+                        return self.traz_janela();
                     } else {
                         crate::relatorio::envia_ao_fechar(&self.srv, self.token.as_deref());
                         return iced::exit();
@@ -535,17 +627,23 @@ impl App {
                 if amigo && let Some(token) = &self.token {
                     self.ver_perfil.carregando = true;
                     let (srv, tok) = (self.srv.clone(), token.clone());
+                    let dono = usuario.clone();
                     let mural = em_segundo_plano(
                         move || {
                             api::mural_lista(&srv, &tok, &usuario).map_err(|e| format!("{e:#}"))
                         },
-                        Msg::MuralCarregado,
+                        move |r| Msg::MuralCarregado(dono.clone(), r),
                     );
                     return Task::batch([mural, self.pede_capas()]);
                 }
                 return self.pede_capas();
             }
-            Msg::MuralCarregado(r) => {
+            Msg::MuralCarregado(dono, r) => {
+                // Another profile was opened before this one's answer came.
+                let ainda = |p: &api::PerfilCompleto| p.usuario == dono;
+                if !self.modal_outro_perfil.as_ref().is_some_and(ainda) {
+                    return Task::none();
+                }
                 self.ver_perfil.carregando = false;
                 match r {
                     Ok(recados) => {
@@ -566,24 +664,26 @@ impl App {
                 if let (Some(token), Some(p)) = (&self.token, &self.modal_outro_perfil) {
                     self.ver_perfil.rascunho.clear();
                     let (srv, tok, usuario) = (self.srv.clone(), token.clone(), p.usuario.clone());
+                    let dono = usuario.clone();
                     return em_segundo_plano(
                         move || {
                             api::mural_envia(&srv, &tok, &usuario, &texto)
                                 .map_err(|e| format!("{e:#}"))
                         },
-                        Msg::MuralCarregado,
+                        move |r| Msg::MuralCarregado(dono.clone(), r),
                     );
                 }
             }
             Msg::ApagaRecado(id) => {
                 if let (Some(token), Some(p)) = (&self.token, &self.modal_outro_perfil) {
                     let (srv, tok, usuario) = (self.srv.clone(), token.clone(), p.usuario.clone());
+                    let dono = usuario.clone();
                     return em_segundo_plano(
                         move || {
                             api::mural_apaga(&srv, &tok, &usuario, &id)
                                 .map_err(|e| format!("{e:#}"))
                         },
-                        Msg::MuralCarregado,
+                        move |r| Msg::MuralCarregado(dono.clone(), r),
                     );
                 }
             }
@@ -592,18 +692,30 @@ impl App {
                 self.erro_global = Some(format!("Não consegui abrir o perfil: {e}"));
             }
             Msg::RascunhoNomePerfil(v) => {
+                let antes = self.perfil_alterado();
                 if let Some(ed) = &mut self.modal_meu_perfil {
                     ed.nome = v;
                 }
+                if !antes && self.perfil_alterado() {
+                    crate::anim::dispara("barra-salvar", std::time::Duration::from_millis(260));
+                }
             }
             Msg::RascunhoBioPerfil(v) => {
+                let antes = self.perfil_alterado();
                 if let Some(ed) = &mut self.modal_meu_perfil {
-                    ed.bio = v;
+                    ed.bio = v.chars().take(140).collect();
+                }
+                if !antes && self.perfil_alterado() {
+                    crate::anim::dispara("barra-salvar", std::time::Duration::from_millis(260));
                 }
             }
             Msg::EscolheCorPerfil(cor) => {
+                let antes = self.perfil_alterado();
                 if let Some(ed) = &mut self.modal_meu_perfil {
                     ed.cor = if cor.is_empty() { None } else { Some(cor) };
+                }
+                if !antes && self.perfil_alterado() {
+                    crate::anim::dispara("barra-salvar", std::time::Duration::from_millis(260));
                 }
             }
             Msg::SalvaMeuPerfil => {
@@ -651,7 +763,7 @@ impl App {
                         });
                     }
                 }
-                self.modal_meu_perfil = None;
+                self.toast = Some(("Perfil salvo.".into(), std::time::Instant::now()));
             }
             Msg::PerfilSalvo(Err(e)) => {
                 if let Some(ed) = &mut self.modal_meu_perfil {
@@ -834,13 +946,6 @@ impl App {
                             Err(e) => Msg::BannerAtualizado(Err(e)),
                         },
                     );
-                }
-            }
-            Msg::TrocaAbaPerfil(aba) => {
-                if let Some(ed) = &mut self.modal_meu_perfil {
-                    ed.aba = aba;
-                    ed.erro = None;
-                    ed.sucesso = None;
                 }
             }
             Msg::RascunhoSenhaAtual(v) => {
@@ -1036,8 +1141,8 @@ impl App {
             Msg::AlternaEnviarRelatorio => {
                 crate::relatorio::define_enviar(!crate::relatorio::enviar_ligado());
             }
-            Msg::AlternaAutostart => {
-                crate::ui::configuracoes::alterna_autostart();
+            Msg::AlternaAutostart(bandeja) => {
+                crate::ui::configuracoes::alterna_autostart(bandeja);
             }
             Msg::JogosRegFiltro(t) => self.jogos_reg_filtro = t,
             Msg::JogosRegAtualiza => {
@@ -1046,6 +1151,7 @@ impl App {
                 return self.pede_capas();
             }
             Msg::JogosRegAdiciona(exec) => {
+                self.popup_jogo = None;
                 // Procura o nome oficial e a capa; sem token, fica o nome do programa.
                 let sugerido = jogos_registrados::nome_sugerido(&exec);
                 let (srv, token) = (self.srv.clone(), self.token.clone());
@@ -1118,10 +1224,14 @@ impl App {
                 return Task::done(Msg::VarreAtividade);
             }
             Msg::JogosRegAlternaSeletor => {
-                self.jogos_reg_seletor_aberto = !self.jogos_reg_seletor_aberto;
-                if self.jogos_reg_seletor_aberto && self.processos_abertos.is_empty() {
-                    self.processos_abertos = jogos_registrados::processos_abertos();
-                }
+                self.popup_jogo = match self.popup_jogo {
+                    Some(_) => None,
+                    None => {
+                        self.jogos_reg_filtro.clear();
+                        self.processos_abertos = jogos_registrados::processos_abertos();
+                        Some(self.cursor)
+                    }
+                };
             }
             Msg::AbreVisaoJogo(j) => {
                 self.modal_visao_jogo = Some(j);
@@ -1151,7 +1261,9 @@ impl App {
                 self.modal_foto = Some(ModalFoto {
                     url: String::new(),
                     titulo,
-                    zoom: 1.0,
+                    zoom: false,
+                    mira: Default::default(),
+                    menu: false,
                     mensagem: Some(id),
                 });
             }
@@ -1168,7 +1280,9 @@ impl App {
                 self.modal_foto = Some(ModalFoto {
                     url,
                     titulo,
-                    zoom: 1.0,
+                    zoom: false,
+                    mira: Default::default(),
+                    menu: false,
                     mensagem: None,
                 });
                 return cmd;
@@ -1176,14 +1290,26 @@ impl App {
             Msg::FechaFoto => {
                 self.modal_foto = None;
             }
-            Msg::ZoomFoto(delta) => {
+            Msg::ZoomFoto => {
                 if let Some(f) = &mut self.modal_foto {
-                    f.zoom = (f.zoom + delta).clamp(0.5, 4.0);
+                    if std::mem::take(&mut f.menu) {
+                        return Task::none();
+                    }
+                    f.zoom = !f.zoom;
+                    return ui::visualizador::mostra(f.mira);
                 }
             }
-            Msg::ResetaZoomFoto => {
+            Msg::MiraFoto(p) => {
                 if let Some(f) = &mut self.modal_foto {
-                    f.zoom = 1.0;
+                    f.mira = ui::visualizador::mira(p, self.janela);
+                    if f.zoom {
+                        return ui::visualizador::mostra(f.mira);
+                    }
+                }
+            }
+            Msg::MenuFoto => {
+                if let Some(f) = &mut self.modal_foto {
+                    f.menu = !f.menu;
                 }
             }
             Msg::AlternaSupressaoRuido => {
@@ -1239,19 +1365,42 @@ impl App {
                 let v = v.min(100);
                 self.prefs_conversas.volume_efeitos = v;
                 self.prefs_conversas.salva();
+            }
+            Msg::AlternaMuteSoundboardGlobal => {
+                let mudo = !self.prefs_conversas.soundboard_mudo;
+                self.prefs_conversas.soundboard_mudo = mudo;
+                self.prefs_conversas.salva();
                 if let Tela::Sala(s) = &mut self.tela {
-                    s.soundboard.volume = v;
+                    s.soundboard.mudo_global = mudo;
+                }
+                if let Some(ca) = &mut self.chamada_ativa {
+                    ca.soundboard.mudo_global = mudo;
                 }
             }
+            Msg::AlternaMuteSoundboardPessoa(uid) => {
+                let sem = &mut self.prefs_conversas.sem_soundboard;
+                if !sem.remove(&uid) {
+                    sem.insert(uid);
+                }
+                self.prefs_conversas.salva();
+            }
             Msg::TestaToque => {
-                let vol = self.prefs_conversas.volume_toque;
-                std::thread::spawn(move || {
-                    let mut wav = som::sintetiza_toque();
-                    som::aplica_volume(&mut wav, vol);
-                    som::reproduz_wav(&wav);
-                });
+                // The one still playing stops before the new one starts.
+                self.previa_do_toque = None;
+                self.previa_do_toque = Some(som::ToqueSonoro::inicia(
+                    som::Toque::Recebendo,
+                    self.prefs_conversas.melodia,
+                    self.prefs_conversas.volume_toque,
+                    true,
+                ));
+            }
+            Msg::EscolheToque(m) => {
+                self.prefs_conversas.melodia = m;
+                self.prefs_conversas.salva();
+                return Task::done(Msg::TestaToque);
             }
             Msg::RecusaToque(id) => {
+                notifica::retira(notifica::Alvo::Toque(id.clone()));
                 if let Some(tx) = &self.avisos_cmd {
                     let _ = tx.send(avisos::Comando::Recusar(id.clone()));
                 }
@@ -1261,18 +1410,24 @@ impl App {
                 }
             }
             Msg::AtendeToque(id) => {
-                self.avisos.toques.retain(|t| t.conversa != id);
-                if self.avisos.toques.is_empty() {
-                    self.toque_sonoro = None;
+                notifica::retira(notifica::Alvo::Toque(id.clone()));
+                if !self.janela_focada {
+                    return Task::batch([self.traz_janela(), self.atende_toque(id)]);
                 }
-                // Já na sala da conversa: só entra na chamada.
-                if matches!(&self.tela, Tela::Sala(s) if s.entrada.sala == id) {
-                    return Task::done(Msg::LigarConversa);
-                }
-                self.ligar_ao_abrir = Some(id.clone());
-                return Task::done(Msg::AbreSala(id));
+                return self.atende_toque(id);
+            }
+            Msg::MostraJanela => return self.traz_janela(),
+            Msg::AbreNotificacao(alvo) => {
+                let abre = match alvo {
+                    notifica::Alvo::Conversa(id) => Task::done(Msg::AbreSala(id)),
+                    notifica::Alvo::Amigos => Task::done(Msg::AbreAmigos),
+                    // The window shows who is calling by itself.
+                    notifica::Alvo::Toque(_) => Task::none(),
+                };
+                return Task::batch([self.traz_janela(), abre]);
             }
             Msg::AbreDm { uid, nome, ligar } => {
+                self.trocador = None;
                 let Some(token) = self.token.clone() else {
                     return Task::none();
                 };
@@ -1295,6 +1450,22 @@ impl App {
                     },
                 );
             }
+            Msg::DigitaNaPrevia(t) => self.texto_da_previa = t,
+            Msg::EnviaDaPrevia { uid, nome } => {
+                if self.texto_da_previa.trim().is_empty() {
+                    return Task::none();
+                }
+                self.menu_contexto = None;
+                self.enviar_ao_abrir = Some((
+                    String::new(),
+                    std::mem::take(&mut self.texto_da_previa).trim().to_string(),
+                ));
+                return Task::done(Msg::AbreDm {
+                    uid,
+                    nome,
+                    ligar: false,
+                });
+            }
             Msg::DmPronta {
                 id,
                 nome,
@@ -1302,13 +1473,36 @@ impl App {
                 erro,
             } => {
                 if let Some(e) = erro {
+                    self.enviar_ao_abrir = None;
                     self.erro_global = Some(format!("Não deu pra abrir a conversa: {e}"));
                     return Task::none();
                 }
                 self.modal_outro_perfil = None;
                 self.titulos_extra.insert(id.clone(), nome);
                 if ligar {
+                    // Already on screen: opening it again does nothing.
+                    if let Tela::Sala(s) = &self.tela
+                        && s.entrada.sala == id
+                        && !s.meu_id.is_empty()
+                    {
+                        self.menu_contexto = None;
+                        return if s.na_chamada {
+                            Task::none()
+                        } else {
+                            Task::done(Msg::LigarConversa)
+                        };
+                    }
                     self.ligar_ao_abrir = Some(id.clone());
+                }
+                if let Some((_, texto)) = self.enviar_ao_abrir.take() {
+                    let aberta = match &mut self.tela {
+                        Tela::Sala(s) if s.entrada.sala == id => Some(&mut **s),
+                        _ => self.chamada_ativa.as_deref_mut(),
+                    };
+                    match aberta.filter(|s| s.entrada.sala == id && !s.meu_id.is_empty()) {
+                        Some(s) => s.manda_texto(texto),
+                        None => self.enviar_ao_abrir = Some((id.clone(), texto)),
+                    }
                 }
                 return Task::done(Msg::AbreSala(id));
             }
@@ -1316,7 +1510,19 @@ impl App {
             Msg::AlternaMenuStatus => self.menu_status_aberto = !self.menu_status_aberto,
             // Só redesenha (cronômetro, toque, controles da tela cheia). Antes
             // fechava o menu de contexto, que sumia sozinho durante a chamada.
-            Msg::TickChamada => {}
+            Msg::TickChamada => {
+                // Mouse parado sobre o palco: os controles saem de cima do vídeo.
+                if let Tela::Sala(s) = &self.tela
+                    && s.ultimo_movimento.elapsed() > std::time::Duration::from_secs(3)
+                {
+                    anim::hover(ui::palco::ID_PALCO, false);
+                }
+                if let Some(j) = &self.janela_do_video
+                    && j.movimento.elapsed() > std::time::Duration::from_secs(3)
+                {
+                    anim::hover(ui::palco::ID_SOLTO, false);
+                }
+            }
             Msg::AbreEditarGrupo(id) => {
                 self.menu_contexto = None;
                 if let Some(c) = self
@@ -1441,7 +1647,8 @@ impl App {
                     ui::grupo::ModoGrupo::Criar,
                     marcado,
                 ));
-                return Task::done(Msg::CarregaAmigos);
+                return Task::done(Msg::CarregaAmigos)
+                    .chain(iced::widget::operation::focus("busca-grupo"));
             }
             Msg::AbreAdicionarPessoas(id) => {
                 self.menu_contexto = None;
@@ -1449,7 +1656,8 @@ impl App {
                     ui::grupo::ModoGrupo::Adicionar(id),
                     None,
                 ));
-                return Task::done(Msg::CarregaAmigos);
+                return Task::done(Msg::CarregaAmigos)
+                    .chain(iced::widget::operation::focus("busca-grupo"));
             }
             Msg::GrupoBusca(v) => {
                 if let Some(m) = &mut self.modal_grupo {
@@ -1508,54 +1716,16 @@ impl App {
                 }
             },
             Msg::AbreMenuPessoa { uid, usuario, nome } => {
-                self.menu_contexto = Some(MenuContexto {
-                    alvo: AlvoMenu::Pessoa { uid, usuario, nome },
-                    x: self.cursor.x,
-                    y: self.cursor.y,
-                });
+                self.abre_menu(AlvoMenu::Pessoa { uid, usuario, nome });
             }
             Msg::AbreMenuTransmissao(dono, de_tela) => {
-                self.menu_contexto = Some(MenuContexto {
-                    alvo: AlvoMenu::Transmissao(dono, de_tela),
-                    x: self.cursor.x,
-                    y: self.cursor.y,
-                });
+                self.abre_menu(AlvoMenu::Transmissao(dono, de_tela));
             }
             Msg::HoverGif(url) => {
                 if url.is_none() {
                     crate::gifanim::define_pressionada(None);
                 }
                 crate::gifanim::define_hover(url);
-            }
-            Msg::QuadroPronto {
-                dono,
-                de_tela,
-                largura,
-                altura,
-                imagem,
-                alocacao,
-                inicio,
-            } => {
-                ui::video::registra_subida(inicio.elapsed().as_secs_f32() * 1000.0);
-                let sala_tela = match &mut self.tela {
-                    Tela::Sala(s) => Some(&mut s.videos),
-                    _ => None,
-                };
-                for videos in sala_tela
-                    .into_iter()
-                    .chain(self.chamada_ativa.as_mut().map(|c| &mut c.videos))
-                {
-                    if let Some(v) = videos
-                        .iter_mut()
-                        .find(|v| v.dono == dono && v.de_tela == de_tela)
-                    {
-                        v.imagem = imagem.clone();
-                        v.alocacao = alocacao.clone();
-                        v.largura = largura;
-                        v.altura = altura;
-                        v.subindo = None;
-                    }
-                }
             }
             Msg::PressionaImagem(chave) => crate::gifanim::define_pressionada(Some(chave)),
             Msg::MinhasListas(Ok(p)) => {
@@ -1633,8 +1803,20 @@ impl App {
                 )));
             }
             Msg::TickGif => {}
+            Msg::EnvioAcabou(id, r) => ui::envio::acabou(id, r),
+            Msg::CancelaEnvio(id) => ui::envio::cancela(id),
+            Msg::RepeteEnvio(id) => {
+                if let Some(token) = self.token.clone() {
+                    return ui::envio::repete(self.srv.clone(), token, id);
+                }
+            }
             Msg::CatalogoCosmeticos(Ok(v)) => crate::cosmeticos::define_catalogo(v),
-            Msg::CatalogoCosmeticos(Err(e)) => log::warn!("[cosmeticos] catálogo: {e}"),
+            Msg::CatalogoCosmeticos(Err(e)) => {
+                log::warn!("[cosmeticos] catálogo: {e}");
+                if let Some(l) = &mut self.loja {
+                    l.falhou = true;
+                }
+            }
             Msg::PessoasCosmeticos(Ok(m)) => crate::cosmeticos::define_todas(m),
             Msg::PessoasCosmeticos(Err(e)) => log::warn!("[cosmeticos] pessoas: {e}"),
             Msg::CosmeticoPronto | Msg::TickCosmeticos => {}
@@ -1722,43 +1904,51 @@ impl App {
                 crate::desempenho::salva(c);
             }
             Msg::AbreTentativasWordle { dia, uid } => {
-                self.menu_contexto = Some(MenuContexto {
-                    alvo: AlvoMenu::WordleJogador { dia, uid },
-                    x: self.cursor.x,
-                    y: self.cursor.y,
-                });
+                self.abre_menu(AlvoMenu::WordleJogador { dia, uid });
             }
+            Msg::PreviaCarregada(r) => match r {
+                Ok(p) => {
+                    self.previas.insert(p.usuario.clone(), *p);
+                    return self.pede_capas();
+                }
+                Err(e) => log::debug!("[previa] {e}"),
+            },
             Msg::AbrePrevia { uid, nome, app } => {
-                self.menu_contexto = Some(MenuContexto {
-                    alvo: AlvoMenu::Previa { uid, nome, app },
-                    x: self.cursor.x,
-                    y: self.cursor.y,
-                });
+                let usuario = self
+                    .avisos
+                    .conversas
+                    .iter()
+                    .flat_map(|c| &c.membros)
+                    .find(|m| uid.as_deref().map_or(m.name == nome, |u| m.uid == u))
+                    .and_then(|m| m.usuario.clone());
+                self.texto_da_previa.clear();
+                self.abre_menu(AlvoMenu::Previa { uid, nome, app });
+                if !app && let Some(usuario) = usuario {
+                    return self.pede_previa(usuario);
+                }
             }
             Msg::AbreMenuConversa(id) => {
-                self.menu_contexto = Some(MenuContexto {
-                    alvo: AlvoMenu::Conversa(id),
-                    x: self.cursor.x,
-                    y: self.cursor.y,
-                });
+                self.abre_menu(AlvoMenu::Conversa(id));
             }
             Msg::AbreMenuMensagem(id) => {
-                self.menu_contexto = Some(MenuContexto {
-                    alvo: AlvoMenu::Mensagem(id),
-                    x: self.cursor.x,
-                    y: self.cursor.y,
-                });
+                self.abre_menu(AlvoMenu::Mensagem(id));
             }
             Msg::AbreMenuMidia(avatar) => {
-                self.menu_contexto = Some(MenuContexto {
-                    alvo: AlvoMenu::Midia(avatar),
-                    x: self.cursor.x,
-                    y: self.cursor.y,
-                });
+                self.abre_menu(AlvoMenu::Midia(avatar));
             }
-            Msg::TrocaPreviaPerfil(atividade) => {
-                if let Some(m) = &mut self.modal_meu_perfil {
-                    m.previa_atividade = atividade;
+            Msg::TrocaAbaVerPerfil(aba) => {
+                if self.ver_perfil.aba != aba {
+                    self.ver_perfil.aba = aba;
+                    ui::efeitos::trocou_aba("perfil");
+                }
+            }
+            Msg::DescartaPerfil => {
+                if let (Some(ed), Some(eu)) = (&mut self.modal_meu_perfil, &self.eu) {
+                    let p = eu.perfil.as_ref();
+                    ed.nome = eu.name.clone();
+                    ed.bio = p.and_then(|p| p.bio.clone()).unwrap_or_default();
+                    ed.cor = p.and_then(|p| p.cor.clone());
+                    ed.erro = None;
                 }
             }
             Msg::VolumeSistema(mic, v) => {
@@ -1883,6 +2073,7 @@ impl App {
             },
             Msg::AbreEncaminhar(id) => {
                 self.menu_contexto = None;
+                self.modal_foto = None;
                 if let Tela::Sala(s) = &self.tela
                     && let Some(m) = s.mensagens.iter().find(|m| m.id == id)
                 {
@@ -1893,14 +2084,18 @@ impl App {
                             "1 imagem".to_string()
                         } else if m.gif.is_some() {
                             "1 GIF".to_string()
+                        } else if let Some(a) = &m.extra.arquivo {
+                            ui::chat::trunca_trecho(&a.nome, 80)
                         } else {
                             "Mensagem".to_string()
                         };
                         self.modal_encaminhar = Some(ui::encaminhar::EstadoEncaminhar::novo(
                             s.entrada.sala.clone(),
-                            id,
+                            id.clone(),
                             resumo,
+                            s.imagens.get(&id).cloned(),
                         ));
+                        return iced::widget::operation::focus("busca-encaminhar");
                     }
                 }
             }
@@ -1920,6 +2115,20 @@ impl App {
                 }
             }
             Msg::FechaEncaminhar => self.modal_encaminhar = None,
+            Msg::TrocadorBusca(busca) => {
+                if let Some(t) = &mut self.trocador {
+                    *t = ui::trocador::EstadoTrocador {
+                        busca,
+                        escolhida: 0,
+                    };
+                }
+            }
+            Msg::TrocadorAponta(i) => {
+                if let Some(t) = &mut self.trocador {
+                    t.escolhida = i;
+                }
+            }
+            Msg::FechaTrocador => self.trocador = None,
             Msg::EncaminhaEnvia => {
                 let (Some(m), Some(token)) = (&mut self.modal_encaminhar, self.token.clone())
                 else {
@@ -1959,7 +2168,38 @@ impl App {
                     }
                 }
             },
+            Msg::ArquivoPorCima(sim) => self.arquivo_por_cima = sim,
+            Msg::ArquivosSoltos(arquivos) => {
+                self.arquivo_por_cima = false;
+                match &mut self.tela {
+                    _ if arquivos.is_empty() => {}
+                    Tela::Sala(s) => return s.update(Msg::ArquivosEscolhidos(arquivos)),
+                    _ => {
+                        return Task::done(Msg::Toast(
+                            "Abra uma conversa para mandar o arquivo.".into(),
+                        ));
+                    }
+                }
+            }
+            // X11 tells it one file at a time.
+            Msg::EventoIced(iced::Event::Window(iced::window::Event::FileHovered(_))) => {
+                self.arquivo_por_cima = true;
+            }
+            Msg::EventoIced(iced::Event::Window(iced::window::Event::FilesHoveredLeft)) => {
+                return Task::done(Msg::ArquivoPorCima(false));
+            }
+            Msg::EventoIced(iced::Event::Window(iced::window::Event::FileDropped(arquivo))) => {
+                return Task::done(Msg::ArquivosSoltos(vec![arquivo]));
+            }
             Msg::Toast(t) => self.toast = Some((t, std::time::Instant::now())),
+            Msg::ModoDaJanela(modo) => return iced::window::set_mode(self.janela_id, modo),
+            Msg::VideoSoltoInteiro => {
+                if let Some(j) = &mut self.janela_do_video {
+                    j.inteira = !j.inteira;
+                    return iced::window::set_mode(j.id, janela_do_video::modo_inteiro(j.inteira));
+                }
+            }
+            Msg::DaJanelaDoVideo(m) => return self.msg_da_janela_do_video(*m),
             Msg::ToastTick => {
                 if self
                     .toast
@@ -2032,11 +2272,7 @@ impl App {
                 }
             }
             Msg::AbreMenuImagem(id) => {
-                self.menu_contexto = Some(MenuContexto {
-                    alvo: AlvoMenu::Imagem(id),
-                    x: self.cursor.x,
-                    y: self.cursor.y,
-                });
+                self.abre_menu(AlvoMenu::Imagem(id));
             }
             Msg::CopiaImagem(id) => {
                 self.menu_contexto = None;
@@ -2074,6 +2310,9 @@ impl App {
             },
             Msg::MenuFaz(inner) => {
                 self.menu_contexto = None;
+                if let Some(f) = &mut self.modal_foto {
+                    f.menu = false;
+                }
                 self.menu_status_aberto = false;
                 return Task::done(*inner);
             }
@@ -2085,6 +2324,7 @@ impl App {
                         s.rascunho.push(' ');
                     }
                     s.rascunho.push_str(&format!("@{nome} "));
+                    return iced::widget::operation::focus("chat-rascunho-input");
                 }
             }
             Msg::CopiaTexto(t) => {
@@ -2129,15 +2369,19 @@ impl App {
             }
             Msg::PedeApagarGrupo(id) => {
                 self.menu_contexto = None;
-                let nome = self
-                    .avisos
-                    .conversas
-                    .iter()
-                    .find(|c| c.id == id)
-                    .map(|c| c.nome.clone())
-                    .unwrap_or_default();
+                let nome = self.nome_do_grupo(&id);
                 self.modal_confirmacao =
                     Some(ui::confirmacao::TipoConfirmacao::ApagarGrupo { id, nome });
+            }
+            Msg::PedeFixar(id) => {
+                self.modal_confirmacao =
+                    Some(ui::confirmacao::TipoConfirmacao::FixarMensagem { id });
+            }
+            Msg::PedeSairDoGrupo(id) => {
+                self.menu_contexto = None;
+                let nome = self.nome_do_grupo(&id);
+                self.modal_confirmacao =
+                    Some(ui::confirmacao::TipoConfirmacao::SairGrupo { id, nome });
             }
             Msg::SaiDoGrupo(id) => {
                 self.menu_contexto = None;
@@ -2159,10 +2403,11 @@ impl App {
                 );
             }
             Msg::GrupoAlterado(r) => {
-                if let Err(e) = r
-                    && let Tela::Salas(s) = &mut self.tela
-                {
-                    s.recusa = Some(e);
+                if let Err(e) = r {
+                    match &mut self.tela {
+                        Tela::Salas(s) => s.recusa = Some(e),
+                        _ => self.erro_global = Some(e),
+                    }
                 }
             }
             Msg::AlternaSilenciarConversa(id) => {
@@ -2172,11 +2417,12 @@ impl App {
             }
             Msg::FechaConversa(id) => {
                 self.menu_contexto = None;
-                if matches!(&self.tela, Tela::Sala(s) if s.entrada.sala == id) {
-                    let _ = self.vai_pras_salas();
-                }
                 self.prefs_conversas.fecha(&id);
                 self.prefs_conversas.salva();
+                // A call going on there keeps going, in the background.
+                if matches!(&self.tela, Tela::Sala(s) if s.entrada.sala == id) {
+                    return Task::done(Msg::AbreAmigos);
+                }
             }
             Msg::LigarConversa => {
                 if let Tela::Sala(s) = &mut self.tela {
@@ -2191,30 +2437,31 @@ impl App {
                 }
             }
             Msg::AbreAmigos => {
+                ui::efeitos::trocou("amigos");
                 self.menu_status_aberto = false;
                 if let Tela::Sala(s) = &mut self.tela {
                     if s.na_chamada {
-                        let s = match std::mem::replace(
-                            &mut self.tela,
-                            Tela::Salas(Salas::default()),
-                        ) {
-                            Tela::Sala(s) => s,
-                            _ => unreachable!(),
-                        };
-                        self.chamada_ativa = Some(s);
-                        self.atualiza_bandeja();
+                        self.chamada_para_o_fundo();
                     } else {
                         let _ = self.vai_pras_salas();
                     }
                 }
-                if let Tela::Salas(s) = &mut self.tela {
-                    s.aba = AbaSalas::Amigos;
-                }
                 return Task::done(Msg::CarregaAmigos);
+            }
+            Msg::FechaAviso if matches!(self.tela, Tela::Salas(_)) => {
+                if let Tela::Salas(s) = &mut self.tela {
+                    s.recusa = None;
+                }
             }
             Msg::TrocaSubAbaAmigos(sub) => {
                 if let Tela::Salas(s) = &mut self.tela {
+                    if s.estado_amigos.sub_aba != sub {
+                        ui::efeitos::trocou("amigos");
+                    }
                     s.estado_amigos.sub_aba = sub;
+                    if sub == ui::amigos::SubAbaAmigos::Adicionar {
+                        return iced::widget::operation::focus(ui::amigos::CAMPO_ADICIONAR);
+                    }
                 }
             }
             Msg::CarregaAmigos => {
@@ -2258,6 +2505,11 @@ impl App {
                             s.estado_amigos.erro = Some(e);
                         }
                     }
+                }
+            }
+            Msg::BuscaAmigos(txt) => {
+                if let Tela::Salas(s) = &mut self.tela {
+                    s.estado_amigos.busca = txt;
                 }
             }
             Msg::InputUsuarioAmigo(txt) => {
@@ -2314,6 +2566,15 @@ impl App {
                             s.estado_amigos.erro = Some(e);
                         }
                     }
+                } else {
+                    // Asked from a profile or a menu, inside a conversation.
+                    let texto = match res {
+                        Ok(true) => "Agora vocês são amigos!".into(),
+                        Ok(false) => "Pedido de amizade enviado.".into(),
+                        Err(e) => e,
+                    };
+                    self.toast = Some((texto, std::time::Instant::now()));
+                    return Task::done(Msg::CarregaAmigos);
                 }
             }
             Msg::RespondePedidoAmigo { uid, aceita } => {
@@ -2330,27 +2591,15 @@ impl App {
             }
             Msg::PedidoAmigoRespondido(res) => match res {
                 Ok(()) => return Task::done(Msg::CarregaAmigos),
-                Err(e) => {
-                    if let Tela::Salas(s) = &mut self.tela {
-                        s.estado_amigos.erro = Some(e);
-                    }
-                }
+                Err(e) => match &mut self.tela {
+                    Tela::Salas(s) => s.estado_amigos.erro = Some(e),
+                    _ => self.erro_global = Some(e),
+                },
             },
-            Msg::PedeConfirmacaoRemocaoAmigo(uid) => {
-                if let Tela::Salas(s) = &mut self.tela {
-                    s.estado_amigos.amigo_para_remover = Some(uid);
-                }
-            }
-            Msg::CancelaRemocaoAmigo => {
-                if let Tela::Salas(s) = &mut self.tela {
-                    s.estado_amigos.amigo_para_remover = None;
-                }
-            }
-            Msg::ConfirmaRemocaoAmigo(uid) => {
-                if let Tela::Salas(s) = &mut self.tela {
-                    s.estado_amigos.amigo_para_remover = None;
-                }
-                return Task::done(Msg::RemoveAmigo(uid));
+            Msg::PedeDesfazerAmizade { uid, nome } => {
+                self.menu_contexto = None;
+                self.modal_confirmacao =
+                    Some(ui::confirmacao::TipoConfirmacao::DesfazerAmizade { uid, nome });
             }
             Msg::RemoveAmigo(uid) => {
                 if let Some(token) = self.token.clone() {
@@ -2363,11 +2612,10 @@ impl App {
             }
             Msg::AmigoRemovido(res) => match res {
                 Ok(()) => return Task::done(Msg::CarregaAmigos),
-                Err(e) => {
-                    if let Tela::Salas(s) = &mut self.tela {
-                        s.estado_amigos.erro = Some(e);
-                    }
-                }
+                Err(e) => match &mut self.tela {
+                    Tela::Salas(s) => s.estado_amigos.erro = Some(e),
+                    _ => self.erro_global = Some(e),
+                },
             },
             Msg::VarreAtividade => {
                 return em_segundo_plano(atividade::detecta_atividade, Msg::AtividadeDetectada);
@@ -2431,16 +2679,6 @@ impl App {
                         tema::salva_tema(&id);
                     }
                 }
-                ui::tema::TemaMsg::Abrir => {
-                    return Task::done(Msg::AbreConfiguracoes(Some(
-                        ui::configuracoes::AbaConfig::Aparencia,
-                    )));
-                }
-                ui::tema::TemaMsg::Fechar => {
-                    self.painel_tema_aberto = false;
-                    self.modal_config = None;
-                    self.editar_perfil_janela = false;
-                }
                 ui::tema::TemaMsg::RecarregarWallust => {
                     let _ = tema::recarrega_wallust();
                 }
@@ -2454,17 +2692,13 @@ impl App {
                 self.menu_contexto = None;
 
                 if aba == ui::configuracoes::AbaConfig::VozVideo {
-                    self.cameras = captura_camera::lista_cameras();
-                    if self.camera_selecionada.is_none() {
-                        self.camera_selecionada = self.cameras.first().map(|c| c.indice);
-                    }
+                    self.le_cameras();
+                    self.perfil_tela = ui::tela::ConfigCompartilharTela::guardada().perfil;
                 }
                 if self.modal_meu_perfil.is_none()
                     && let Some(eu) = &self.eu
                 {
                     self.modal_meu_perfil = Some(ui::perfil::EdicaoPerfil {
-                        aba: ui::perfil::AbaPerfil::Perfil,
-                        previa_atividade: false,
                         nome: eu.name.clone(),
                         bio: eu
                             .perfil
@@ -2491,11 +2725,8 @@ impl App {
                     });
                 }
                 let tarefa_audio = if aba == ui::configuracoes::AbaConfig::VozVideo {
-                    if let Tela::Sala(s) = &mut self.tela {
+                    if let Some(s) = self.sala_do_audio() {
                         s.manda(sala::Comando::AtualizaDispositivosAudio);
-                        Task::none()
-                    } else if let Some(ca) = &mut self.chamada_ativa {
-                        ca.manda(sala::Comando::AtualizaDispositivosAudio);
                         Task::none()
                     } else {
                         em_segundo_plano(
@@ -2540,20 +2771,33 @@ impl App {
                 return Task::batch([tarefa_vol, listas, tarefa_audio]);
             }
             Msg::FechaConfiguracoes => {
-                if self.painel_audio.testando_mic {
-                    self.painel_audio.testando_mic = false;
-                    self.painel_audio.nivel_mic = 0.0;
-                    if let Tela::Sala(s) = &mut self.tela {
-                        s.manda(sala::Comando::ParaTesteMic);
-                    } else if let Some(ca) = &mut self.chamada_ativa {
-                        ca.manda(sala::Comando::ParaTesteMic);
-                    }
-                }
+                self.painel_audio.testando_mic = false;
                 self.modal_config = None;
                 self.editar_perfil_janela = false;
+                self.popup_jogo = None;
+                self.busca_config.clear();
             }
+            Msg::BuscaConfig(t) => self.busca_config = t,
+            Msg::RolaConfig(i) => {
+                if let Some(aba) = self.modal_config {
+                    return ui::config_secoes::rola_ate(aba, i);
+                }
+            }
+            Msg::MedeConfig => {
+                if let Some(aba) = self.modal_config {
+                    return ui::config_secoes::mede(aba).map(Msg::MediuConfig);
+                }
+            }
+            Msg::MediuConfig(m) => self.secao_config = m.atual(),
             Msg::TrocaAbaConfig(aba) => {
+                if self.modal_config != Some(aba) {
+                    anim::dispara(
+                        ui::configuracoes::ANIM_RAMO,
+                        std::time::Duration::from_millis(180),
+                    );
+                }
                 self.modal_config = Some(aba);
+                self.secao_config = 0;
                 // Cada aba começa do topo (a rolagem era a mesma para todas).
                 let topo = iced::widget::operation::snap_to(
                     ui::configuracoes::ID_ROLAGEM,
@@ -2563,10 +2807,8 @@ impl App {
                     return Task::batch([topo, Task::done(Msg::JogosRegAtualiza)]);
                 }
                 if aba == ui::configuracoes::AbaConfig::VozVideo {
-                    self.cameras = captura_camera::lista_cameras();
-                    if self.camera_selecionada.is_none() {
-                        self.camera_selecionada = self.cameras.first().map(|c| c.indice);
-                    }
+                    self.le_cameras();
+                    self.perfil_tela = ui::tela::ConfigCompartilharTela::guardada().perfil;
                     // Os volumes do sistema também (antes só eram lidos ao abrir
                     // as configurações já nesta aba).
                     let volumes = em_segundo_plano(
@@ -2578,11 +2820,8 @@ impl App {
                         },
                         |(mic, saida)| Msg::VolumesSistemaLidos(mic, saida),
                     );
-                    let tarefa_audio = if let Tela::Sala(s) = &mut self.tela {
+                    let tarefa_audio = if let Some(s) = self.sala_do_audio() {
                         s.manda(sala::Comando::AtualizaDispositivosAudio);
-                        Task::none()
-                    } else if let Some(ca) = &mut self.chamada_ativa {
-                        ca.manda(sala::Comando::AtualizaDispositivosAudio);
                         Task::none()
                     } else {
                         em_segundo_plano(
@@ -2628,16 +2867,8 @@ impl App {
                         .map(|d| d.nome.clone());
                     dispositivos::salva_dispositivo_gravacao(&guid, nome.as_deref());
                 }
-                if let Tela::Sala(s) = &mut self.tela {
-                    if let Some(pa) = &mut s.painel_audio {
-                        pa.entrada_selecionada = Some(guid.clone());
-                    }
+                if let Some(s) = self.sala_do_audio() {
                     s.manda(sala::Comando::SelecionaDispositivoGravacao(guid));
-                } else if let Some(ca) = &mut self.chamada_ativa {
-                    if let Some(pa) = &mut ca.painel_audio {
-                        pa.entrada_selecionada = Some(guid.clone());
-                    }
-                    ca.manda(sala::Comando::SelecionaDispositivoGravacao(guid));
                 }
             }
             Msg::SelecionaSaidaAudio(guid) => {
@@ -2655,46 +2886,36 @@ impl App {
                         .map(|d| d.nome.clone());
                     dispositivos::salva_dispositivo_reproducao(&guid, nome.as_deref());
                 }
-                if let Tela::Sala(s) = &mut self.tela {
-                    if let Some(pa) = &mut s.painel_audio {
-                        pa.saida_selecionada = Some(guid.clone());
-                    }
+                if let Some(s) = self.sala_do_audio() {
                     s.manda(sala::Comando::SelecionaDispositivoReproducao(guid));
-                } else if let Some(ca) = &mut self.chamada_ativa {
-                    if let Some(pa) = &mut ca.painel_audio {
-                        pa.saida_selecionada = Some(guid.clone());
-                    }
-                    ca.manda(sala::Comando::SelecionaDispositivoReproducao(guid));
                 }
             }
             Msg::AlternaTesteMic => {
                 self.painel_audio.testando_mic = !self.painel_audio.testando_mic;
-                let testando = self.painel_audio.testando_mic;
-                if let Tela::Sala(s) = &mut self.tela {
-                    if let Some(pa) = &mut s.painel_audio {
-                        pa.testando_mic = testando;
-                    }
-                    if testando {
-                        s.manda(sala::Comando::IniciaTesteMic);
-                    } else {
-                        self.painel_audio.nivel_mic = 0.0;
-                        s.manda(sala::Comando::ParaTesteMic);
-                    }
-                } else if let Some(ca) = &mut self.chamada_ativa {
-                    if let Some(pa) = &mut ca.painel_audio {
-                        pa.testando_mic = testando;
-                    }
-                    if testando {
-                        ca.manda(sala::Comando::IniciaTesteMic);
-                    } else {
-                        self.painel_audio.nivel_mic = 0.0;
-                        ca.manda(sala::Comando::ParaTesteMic);
-                    }
-                }
+            }
+            Msg::NivelMic(nivel) => self.painel_audio.nivel_mic = nivel,
+            Msg::AlternaSensibilidadeAutomatica => {
+                let pa = &mut self.painel_audio;
+                pa.sensibilidade = match pa.sensibilidade {
+                    Some(_) => None,
+                    None => Some(20),
+                };
+                self.aplica_sensibilidade();
+                return Task::done(Msg::SalvaSensibilidade);
+            }
+            Msg::DefineSensibilidade(n) => {
+                self.painel_audio.sensibilidade = Some(n);
+                self.aplica_sensibilidade();
+            }
+            Msg::SalvaSensibilidade => {
+                let mut cfg = dispositivos::carrega_config();
+                cfg.sensibilidade = self.painel_audio.sensibilidade;
+                dispositivos::salva_config(&cfg);
             }
             Msg::SelecionaCameraConfig(idx) => {
                 self.camera_selecionada = Some(idx);
-                if let Tela::Sala(s) = &mut self.tela
+                dispositivos::lembra_camera(&self.cameras, idx);
+                if let Some(s) = self.sala_do_audio()
                     && s.com_camera
                 {
                     s.manda(sala::Comando::IniciarCamera { indice: idx });
@@ -2702,9 +2923,17 @@ impl App {
             }
             Msg::AlternaEspelharCamera => {
                 self.espelhar_camera = !self.espelhar_camera;
+                captura_camera::ESPELHO
+                    .store(self.espelhar_camera, std::sync::atomic::Ordering::Relaxed);
+                let mut cfg = dispositivos::carrega_config();
+                cfg.camera_sem_espelho = !self.espelhar_camera;
+                dispositivos::salva_config(&cfg);
             }
             Msg::SelecionaPerfilTelaConfig(perfil) => {
                 self.perfil_tela = perfil;
+                let mut guardada = ui::tela::ConfigCompartilharTela::guardada();
+                guardada.perfil = perfil;
+                guardada.salva();
                 if let Tela::Sala(s) = &mut self.tela
                     && let Some(cfg) = &mut s.config_tela
                 {
@@ -2713,12 +2942,12 @@ impl App {
             }
             Msg::AlternaPttAtivo => {
                 self.ptt.ativo = !self.ptt.ativo;
+                self.aplica_sensibilidade();
                 ptt::salva_config(&self.ptt);
-                if let Tela::Sala(s) = &mut self.tela {
-                    s.ptt.ativo = self.ptt.ativo;
-                    s.manda(sala::Comando::PttConfigurado {
-                        ativo: self.ptt.ativo,
-                    });
+                let ativo = self.ptt.ativo;
+                for s in self.salas_abertas() {
+                    s.ptt.ativo = ativo;
+                    s.manda(sala::Comando::PttConfigurado { ativo });
                 }
             }
             Msg::SelecionaDensidade(d) => {
@@ -2794,14 +3023,7 @@ impl App {
                     },
                     |(mic, saida)| Msg::VolumesSistemaLidos(mic, saida),
                 );
-                // O "Nível de entrada" vem do mesmo medidor do teste de microfone
-                // (na chamada ele lê a trilha que já existe, sem abrir outra).
-                let nivel = if self.painel_audio.testando_mic {
-                    Task::none()
-                } else {
-                    Task::done(Msg::AlternaTesteMic)
-                };
-                return Task::batch([volumes, nivel]);
+                return volumes;
             }
             Msg::FechaPopupVoz => self.fecha_popup_voz(),
             Msg::AlternaSubVoz(sub) => {
@@ -2809,27 +3031,17 @@ impl App {
                     p.sub = (p.sub != Some(sub)).then_some(sub);
                 }
             }
-            Msg::AbreConfigAudio => {
-                return Task::done(Msg::AbreConfiguracoes(Some(
-                    ui::configuracoes::AbaConfig::VozVideo,
-                )));
-            }
-            Msg::FechaConfigAudio => {
-                return Task::done(Msg::FechaConfiguracoes);
-            }
             Msg::EventoIced(iced::Event::Window(iced::window::Event::CloseRequested)) => {
-                if self.minimizar_para_bandeja {
-                    return iced::window::latest().and_then(|id| iced::window::minimize(id, true));
+                if self.minimizar_para_bandeja && ui::bandeja::a_vista() {
+                    // Really closed: Hyprland and others ignore "minimize".
+                    self.janela_aberta = false;
+                    let saiu = iced::Event::Window(iced::window::Event::Unfocused);
+                    return Task::batch([
+                        Task::done(Msg::EventoIced(saiu)),
+                        iced::window::close(self.janela_id),
+                    ]);
                 }
-                let em_chamada = if let Tela::Sala(s) = &self.tela {
-                    if s.na_chamada {
-                        Some(s.titulo.clone())
-                    } else {
-                        self.chamada_ativa.as_ref().map(|c| c.titulo.clone())
-                    }
-                } else {
-                    self.chamada_ativa.as_ref().map(|c| c.titulo.clone())
-                };
+                let em_chamada = self.titulo_da_chamada();
                 if let Some(sala) = em_chamada {
                     self.modal_confirmacao =
                         Some(ui::confirmacao::TipoConfirmacao::FecharAplicativo {
@@ -2840,6 +3052,17 @@ impl App {
                     crate::relatorio::envia_ao_fechar(&self.srv, self.token.as_deref());
                     return iced::exit();
                 }
+            }
+            Msg::EventoIced(iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Tab),
+                modifiers,
+                ..
+            })) if matches!(self.tela, Tela::Login(_)) || anim::ha_janela() => {
+                return if modifiers.shift() {
+                    iced::widget::operation::focus_previous()
+                } else {
+                    iced::widget::operation::focus_next()
+                };
             }
             // Ctrl+C com texto de mensagem selecionado: copia pela própria
             // seleção (guardada no conteúdo), sem depender do foco do editor.
@@ -2915,7 +3138,7 @@ impl App {
                 key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
                 ..
             })) if self.loja.is_some() => {
-                return Task::done(Msg::FechaLoja);
+                return self.atualiza(Msg::FechaLoja);
             }
             Msg::EventoIced(iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                 key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
@@ -2923,6 +3146,10 @@ impl App {
             })) if self.modal_foto.is_some() => {
                 self.modal_foto = None;
             }
+            Msg::EventoIced(iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                ..
+            })) if self.popup_jogo.is_some() => self.popup_jogo = None,
             Msg::EventoIced(iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                 key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
                 ..
@@ -2943,7 +3170,6 @@ impl App {
                 || self.modal_grupo.is_some()
                 || self.menu_contexto.is_some()
                 || self.menu_status_aberto
-                || self.painel_tema_aberto
                 || self.painel_diag_aberto
                 || self.modal_meu_perfil.is_some()
                 || self.modal_outro_perfil.is_some()
@@ -2952,20 +3178,13 @@ impl App {
                 || self.popup_voz.is_some() =>
             {
                 self.fecha_popup_voz();
-                if self.painel_audio.testando_mic {
-                    self.painel_audio.testando_mic = false;
-                    self.painel_audio.nivel_mic = 0.0;
-                    if let Tela::Sala(s) = &mut self.tela {
-                        s.manda(sala::Comando::ParaTesteMic);
-                    }
-                }
+                self.painel_audio.testando_mic = false;
                 self.modal_config = None;
                 self.editar_perfil_janela = false;
                 self.modal_editar_grupo = None;
                 self.modal_grupo = None;
                 self.menu_contexto = None;
                 self.menu_status_aberto = false;
-                self.painel_tema_aberto = false;
                 self.painel_diag_aberto = false;
                 self.modal_meu_perfil = None;
                 self.modal_outro_perfil = None;
@@ -2974,7 +3193,7 @@ impl App {
                 self.modal_foto = None;
                 self.modal_visao_jogo = None;
                 self.jogos_reg_renomeando = None;
-                self.jogos_reg_seletor_aberto = false;
+                self.popup_jogo = None;
             }
             Msg::EventoIced(iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                 key,
@@ -2996,8 +3215,9 @@ impl App {
                     self.ptt.rotulo = rotulo;
                     ptt::salva_config(&self.ptt);
                     self.capturando_ptt = false;
-                    if let Tela::Sala(s) = &mut self.tela {
-                        s.ptt = self.ptt.clone();
+                    let ptt = self.ptt.clone();
+                    for s in self.salas_abertas() {
+                        s.ptt = ptt.clone();
                         s.capturando_ptt = false;
                     }
                 }
@@ -3062,10 +3282,10 @@ impl App {
                     self.atualiza_bandeja();
                     return res;
                 }
-                if let Some(ca) = &mut self.chamada_ativa {
-                    ca.mudo = !ca.mudo;
-                    ca.manda(sala::Comando::Mudo(ca.mudo));
-                    self.atualiza_bandeja();
+                if let Some(ca) = &mut self.chamada_ativa
+                    && !ca.mudo_forcado
+                {
+                    ca.manda(sala::Comando::Mudo(!ca.mudo));
                 }
             }
             Msg::AlternaSurdo => {
@@ -3077,9 +3297,7 @@ impl App {
                     return res;
                 }
                 if let Some(ca) = &mut self.chamada_ativa {
-                    ca.surdo = !ca.surdo;
-                    ca.manda(sala::Comando::Surdo(ca.surdo));
-                    self.atualiza_bandeja();
+                    ca.manda(sala::Comando::Surdo(!ca.surdo));
                 }
             }
             Msg::SaiDaChamada => {
@@ -3123,8 +3341,9 @@ impl App {
                 {
                     return s.update(Msg::PedeCamera);
                 }
+                self.le_cameras();
+                let indice = self.camera_selecionada.unwrap_or(0);
                 if let Some(ca) = &mut self.chamada_ativa {
-                    let indice = self.camera_selecionada.unwrap_or(0);
                     ca.manda(sala::Comando::IniciarCamera { indice });
                     ca.com_camera = true;
                 }
@@ -3146,13 +3365,16 @@ impl App {
                 {
                     return s.update(Msg::PedeTela);
                 }
-                if let Some(ca) = self.chamada_ativa.take() {
-                    let id = ca.entrada.sala.clone();
-                    self.avisos.marca_lida(&id);
-                    self.tela = Tela::Sala(ca);
-                    self.atualiza_bandeja();
+                if self.volta_para_a_chamada() {
                     return Task::done(Msg::PedeTela);
                 }
+            }
+            // From the voice panel, with the call behind another screen.
+            Msg::AlternaMenuAtividades | Msg::AlternaPainelSoundboard
+                if self.chamada_ativa.is_some() =>
+            {
+                self.volta_para_a_chamada();
+                return self.update(msg);
             }
             other => {
                 if let Tela::Sala(s) = &mut self.tela {
@@ -3170,15 +3392,27 @@ impl App {
 }
 
 impl App {
+    /// The conversation of the call running behind takes the screen.
+    fn volta_para_a_chamada(&mut self) -> bool {
+        let Some(mut ca) = self.chamada_ativa.take() else {
+            return false;
+        };
+        self.avisos.marca_lida(&ca.entrada.sala);
+        ca.cursor_pos = self.cursor;
+        self.tela = Tela::Sala(ca);
+        self.atualiza_bandeja();
+        true
+    }
+
     /// Bytes da imagem de uma mensagem da sala aberta.
     fn bytes_da_imagem(&self, id: &str) -> Option<Vec<u8>> {
         let Tela::Sala(s) = &self.tela else {
             return None;
         };
-        s.mensagens
-            .iter()
-            .find(|m| m.id == id)
-            .and_then(|m| m.imagem.clone())
+        match s.imagens.get(id)? {
+            image::Handle::Bytes(_, b) => Some(b.to_vec()),
+            _ => None,
+        }
     }
 }
 

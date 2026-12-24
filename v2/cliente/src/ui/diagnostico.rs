@@ -1,13 +1,12 @@
-//! Painel de diagnóstico do Lincast Chat (Ctrl+Shift+D).
+//! Painel de diagnóstico do Linchat (Ctrl+Shift+D).
 //!
 //! Exibe métricas de rede WebRTC por par (candidatos ICE, tipo de rota, RTT,
 //! perda de pacotes, jitter, bitrate), estado dos dispositivos de mídia locais,
 //! servidores ICE configurados e telemetria operacional do servidor (/api/metrics).
 
-use iced::widget::{
-    Column, Container, Row, button, column, container, row, scrollable, space, text,
-};
-use iced::{Alignment, Border, Color, Element, Length, Shadow, Vector};
+use crate::ui::fluido::{button, scrollable};
+use iced::widget::{Column, Container, Row, column, container, row, space, text};
+use iced::{Alignment, Border, Color, Element, Length};
 
 use crate::api::MetricasServidor;
 use crate::sala::QualidadeConexao;
@@ -127,19 +126,10 @@ pub fn modal_diagnostico<'a, M: 'a + Clone>(
     ao_atualizar: M,
 ) -> Element<'a, M> {
     // --- Cabeçalho do modal ---
-    let titulo = text("Painel de Diagnóstico").size(17).color(p.texto);
-
-    let badge_atalho = container(text("Ctrl+Shift+D ou Esc").size(11).color(p.texto_fraco))
-        .padding([3, 8])
-        .style(move |_| container::Style {
-            background: Some(p.lateral.into()),
-            border: Border {
-                color: p.borda,
-                width: 1.0,
-                radius: 4.0.into(),
-            },
-            ..Default::default()
-        });
+    let titulo = text("Diagnóstico")
+        .size(20)
+        .font(crate::negrito())
+        .color(p.texto);
 
     let btn_atualizar = button(
         row![
@@ -156,22 +146,7 @@ pub fn modal_diagnostico<'a, M: 'a + Clone>(
         .align_y(iced::Alignment::Center),
     )
     .padding([5, 10])
-    .style(move |_, status| {
-        let mut base = p.lateral;
-        if status == button::Status::Hovered {
-            base = p.borda;
-        }
-        button::Style {
-            background: Some(base.into()),
-            text_color: p.texto,
-            border: Border {
-                color: p.borda,
-                width: 1.0,
-                radius: 5.0.into(),
-            },
-            ..Default::default()
-        }
-    })
+    .style(crate::tema::botao_secundario)
     .on_press(ao_atualizar);
 
     let btn_fechar = button(crate::ui::efeitos::ico(
@@ -180,27 +155,11 @@ pub fn modal_diagnostico<'a, M: 'a + Clone>(
         p.texto_fraco,
     ))
     .padding([4, 8])
-    .style(move |_, status| {
-        let bg = if status == button::Status::Hovered {
-            Some(p.lateral.into())
-        } else {
-            None
-        };
-        button::Style {
-            background: bg,
-            text_color: p.texto,
-            border: Border {
-                radius: 4.0.into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        }
-    })
+    .style(crate::tema::botao_icone(false, false))
     .on_press(ao_fechar.clone());
 
     let cabecalho = row![
         titulo,
-        badge_atalho,
         space().width(Length::Fill),
         btn_atualizar,
         btn_fechar,
@@ -210,7 +169,7 @@ pub fn modal_diagnostico<'a, M: 'a + Clone>(
 
     // --- Seção 1: Cliente e Mídia Local ---
     let cartao_local = cria_cartao(
-        "Cliente e Dispositivos Locais",
+        "Este computador",
         column![
             item_diagnostico("Versão do App", &local.versao_app, p.texto, p.texto_fraco),
             item_diagnostico("Usuário Conectado", &local.usuario, p.texto, p.texto_fraco),
@@ -365,7 +324,7 @@ pub fn modal_diagnostico<'a, M: 'a + Clone>(
                         background: Some(p.fundo.into()),
                         border: Border {
                             color: p.borda,
-                            width: 1.0,
+                            width: 0.0,
                             radius: 6.0.into(),
                         },
                         ..Default::default()
@@ -377,7 +336,7 @@ pub fn modal_diagnostico<'a, M: 'a + Clone>(
     };
 
     let cartao_peers = cria_cartao(
-        &format!("Pares WebRTC em Chamada ({})", peers.len()),
+        &format!("Pessoas na chamada ({})", peers.len()),
         conteudo_peers,
         p.lateral,
         p.borda,
@@ -460,7 +419,7 @@ pub fn modal_diagnostico<'a, M: 'a + Clone>(
         ]
         .spacing(6)
         .into(),
-        None if carregando_metricas => text("Consultando /api/metrics no servidor...")
+        None if carregando_metricas => text("Consultando o servidor…")
             .size(13)
             .color(p.texto_fraco)
             .into(),
@@ -470,42 +429,7 @@ pub fn modal_diagnostico<'a, M: 'a + Clone>(
             .into(),
     };
 
-    let cartao_servidor = cria_cartao(
-        "Métricas Operacionais do Servidor (/api/metrics)",
-        conteudo_servidor,
-        p.lateral,
-        p.borda,
-        p.texto,
-    );
-
-    // --- Rodapé ---
-    let rodape = row![
-        text("LinCast Chat • WebRTC Diagnóstico em Tempo Real")
-            .size(11)
-            .color(p.texto_fraco),
-        space().width(Length::Fill),
-        button(text("Fechar").size(12).color(p.texto))
-            .padding([6, 16])
-            .style(move |_, status| {
-                let bg = if status == button::Status::Hovered {
-                    p.borda
-                } else {
-                    p.lateral
-                };
-                button::Style {
-                    background: Some(bg.into()),
-                    text_color: p.texto,
-                    border: Border {
-                        color: p.borda,
-                        width: 1.0,
-                        radius: 6.0.into(),
-                    },
-                    ..Default::default()
-                }
-            })
-            .on_press(ao_fechar),
-    ]
-    .align_y(Alignment::Center);
+    let cartao_servidor = cria_cartao("Servidor", conteudo_servidor, p.lateral, p.borda, p.texto);
 
     let corpo = scrollable(
         column![cartao_local, cartao_peers, cartao_servidor]
@@ -514,39 +438,15 @@ pub fn modal_diagnostico<'a, M: 'a + Clone>(
     )
     .height(Length::FillPortion(1));
 
-    let painel = container(
-        column![cabecalho, corpo, rodape]
+    container(
+        column![cabecalho, corpo]
             .spacing(12)
             .width(Length::Fixed(640.0))
             .height(Length::Fixed(560.0)),
     )
-    .padding(18)
-    .style(move |_| container::Style {
-        background: Some(p.elevado.into()),
-        border: Border {
-            color: p.destaque,
-            width: 1.5,
-            radius: 10.0.into(),
-        },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.5),
-            offset: Vector::new(0.0, 6.0),
-            blur_radius: 16.0,
-        },
-        ..Default::default()
-    });
-
-    // Fundo semitransparente escuro
-    container(painel)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Color::from_rgba(0.0, 0.0, 0.0, 0.65).into()),
-            ..Default::default()
-        })
-        .into()
+    .padding(20)
+    .style(crate::tema::flutuante)
+    .into()
 }
 
 fn cria_cartao<'a, M: 'a>(
@@ -570,7 +470,7 @@ fn cria_cartao<'a, M: 'a>(
         background: Some(fundo.into()),
         border: Border {
             color: borda,
-            width: 1.0,
+            width: 0.0,
             radius: 8.0.into(),
         },
         ..Default::default()

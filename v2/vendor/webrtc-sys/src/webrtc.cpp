@@ -150,7 +150,8 @@ std::shared_ptr<VideoTrack> RtcRuntime::get_or_create_video_track(
 }
 
 LogSink::LogSink(
-    rust::Fn<void(rust::String message, LoggingSeverity severity)> fnc)
+    rust::Fn<void(rust::String message, LoggingSeverity severity)> fnc,
+    bool verbose)
     : fnc_(fnc) {
   // m150 replaced the old "release builds don't log" default with LoggingConfig,
   // which defaults to log_to_stderr=true / debug_severity=LS_INFO and installs
@@ -160,7 +161,12 @@ LogSink::LogSink(
   webrtc::LogMessage::SetLogToStderr(false);
   webrtc::LogMessage::LogToDebug(webrtc::LoggingSeverity::LS_NONE);
 
-  webrtc::LogMessage::AddLogToStream(this, webrtc::LoggingSeverity::LS_VERBOSE);
+  // Linchat: with nobody reading, LS_NONE. At LS_VERBOSE each line is built just
+  // to be thrown away, several per packet and per ICE candidate pair: with six
+  // peers the network thread spent a whole core on that and no video got out.
+  webrtc::LogMessage::AddLogToStream(
+      this, verbose ? webrtc::LoggingSeverity::LS_VERBOSE
+                    : webrtc::LoggingSeverity::LS_NONE);
 }
 
 LogSink::~LogSink() {
@@ -173,8 +179,9 @@ void LogSink::OnLogMessage(const std::string& message,
 }
 
 std::unique_ptr<LogSink> new_log_sink(
-    rust::Fn<void(rust::String, LoggingSeverity)> fnc) {
-  return std::make_unique<LogSink>(fnc);
+    rust::Fn<void(rust::String, LoggingSeverity)> fnc,
+    bool verbose) {
+  return std::make_unique<LogSink>(fnc, verbose);
 }
 
 rust::String create_random_uuid() {

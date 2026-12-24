@@ -1,8 +1,9 @@
 //! Barra que aparece ao passar o mouse numa mensagem (reações rápidas,
 //! emoji, responder, encaminhar e "⋯").
 
-use iced::widget::{button, container, row, text};
-use iced::{Alignment, Background, Border, Element, Length};
+use crate::ui::fluido::button;
+use iced::widget::{container, row, text};
+use iced::{Alignment, Element, Length};
 
 use crate::ui::efeitos::ico;
 use crate::{Msg, icones, tema};
@@ -53,14 +54,6 @@ pub fn barra_hover<'a>(id: &str, autor: &str, texto: &str) -> Element<'a, Msg> {
     container(r)
         .padding(1)
         .width(Length::Shrink)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(c.lateral)),
-            border: Border {
-                color: c.borda,
-                width: 1.0,
-                radius: tema::RAIO.into(),
-            },
-            ..Default::default()
-        })
+        .style(tema::flutuante)
         .into()
 }

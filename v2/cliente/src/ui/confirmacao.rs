@@ -3,10 +3,11 @@
 //! Evita desconexões acidentais quando o usuário clica no botão de voltar ou tenta
 //! fechar a janela durante uma chamada ativa de voz/vídeo.
 
-use iced::widget::{button, column, container, row, space, text};
-use iced::{Alignment, Border, Color, Element, Length, Shadow, Vector};
+use crate::ui::fluido::{button, scrollable};
+use iced::widget::{column, container, row, text};
+use iced::{Element, Length, Padding};
 
-use crate::tema::Cores;
+use crate::{Msg, fraco, icones, negrito, tema, ui};
 
 /// Tipos de ação crítica que exigem confirmação do usuário.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +23,17 @@ pub enum TipoConfirmacao {
         id: String,
         nome: String,
     },
+    SairGrupo {
+        id: String,
+        nome: String,
+    },
+    DesfazerAmizade {
+        uid: String,
+        nome: String,
+    },
+    FixarMensagem {
+        id: String,
+    },
 }
 
 impl TipoConfirmacao {
@@ -31,6 +43,9 @@ impl TipoConfirmacao {
             Self::FecharAplicativo { sala: Some(_) } => "Sair da chamada e fechar o app?",
             Self::FecharAplicativo { sala: None } => "Fechar o aplicativo?",
             Self::ApagarGrupo { .. } => "Apagar o grupo?",
+            Self::SairGrupo { .. } => "Sair do grupo?",
+            Self::DesfazerAmizade { .. } => "Desfazer amizade?",
+            Self::FixarMensagem { .. } => "Fixar esta mensagem?",
         }
     }
 
@@ -46,12 +61,19 @@ impl TipoConfirmacao {
                     "Você está conectado na chamada em #{sala}. Ao fechar, você será desconectado da chamada e o aplicativo será encerrado."
                 )
             }
-            Self::FecharAplicativo { sala: None } => {
-                "Deseja realmente encerrar o Lincast Chat?".into()
-            }
+            Self::FecharAplicativo { sala: None } => "Deseja realmente encerrar o Linchat?".into(),
             Self::ApagarGrupo { nome, .. } => format!(
                 "O grupo \"{nome}\" e todo o chat dele (mensagens, imagens e arquivos) somem para sempre, para todo mundo. Isso não tem volta."
             ),
+            Self::SairGrupo { nome, .. } => {
+                format!("Para voltar a \"{nome}\", alguém do grupo precisa adicionar você de novo.")
+            }
+            Self::DesfazerAmizade { nome, .. } => {
+                format!("{nome} sai da sua lista de amigos. As mensagens de vocês continuam aqui.")
+            }
+            Self::FixarMensagem { .. } => {
+                "Ela fica guardada nas mensagens fixadas, para todo mundo desta conversa.".into()
+            }
         }
     }
 
@@ -60,105 +82,76 @@ impl TipoConfirmacao {
             Self::SairChamada { .. } => "Sair da chamada",
             Self::FecharAplicativo { .. } => "Fechar app",
             Self::ApagarGrupo { .. } => "Apagar grupo",
+            Self::SairGrupo { .. } => "Sair do grupo",
+            Self::DesfazerAmizade { .. } => "Desfazer amizade",
+            Self::FixarMensagem { .. } => "Fixar",
         }
     }
 }
 
-/// Renderiza o diálogo modal de confirmação.
-pub fn modal_confirmacao<'a, M: 'a + Clone>(
+/// The confirmation window; `previa` is what the action is about. Clicking
+/// outside it cancels.
+pub fn modal_confirmacao<'a>(
     tipo: &TipoConfirmacao,
-    p: Cores,
-    ao_confirmar: M,
-    ao_cancelar: M,
-) -> Element<'a, M> {
-    let titulo = text(tipo.titulo()).size(16).color(p.texto);
-
-    let icone = container(crate::ui::efeitos::ico(
-        crate::icones::aviso_triangulo(),
-        22.0,
-        p.alerta,
-    ))
-    .padding(8);
-
-    let topo = row![icone, titulo].spacing(8).align_y(Alignment::Center);
-
-    let corpo = text(tipo.mensagem()).size(13).color(p.texto_fraco);
-
-    let btn_cancelar = button(text("Cancelar").size(13).color(p.texto))
-        .padding([8, 16])
-        .style(move |_, status| {
-            let bg = if status == button::Status::Hovered {
-                p.borda
-            } else {
-                p.lateral
-            };
-            button::Style {
-                background: Some(bg.into()),
-                text_color: p.texto,
-                border: Border {
-                    color: p.borda,
-                    width: 1.0,
-                    radius: 6.0.into(),
-                },
+    previa: Option<Element<'a, Msg>>,
+) -> Element<'a, Msg> {
+    let botao = |rotulo, estilo: fn(&_, _) -> _, msg| {
+        button(container(text(rotulo).size(16).font(tema::media())).center(Length::Fill))
+            .width(Length::Fill)
+            .height(40)
+            .padding(0)
+            .style(estilo)
+            .on_press(msg)
+    };
+    let c = tema::cores();
+    let fecha = button(ui::efeitos::ico(icones::fechar(), 22.0, c.texto_medio))
+        .padding(6)
+        .style(tema::botao_icone(false, false))
+        .on_press(Msg::CancelaAcaoCritica);
+    let previa = previa.map(|p| {
+        container(scrollable(container(p).padding(16)).style(tema::rolagem))
+            .max_height(320)
+            .width(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(tema::cores().fundo.into()),
+                border: iced::border::rounded(tema::RAIO),
                 ..Default::default()
-            }
-        })
-        .on_press(ao_cancelar);
-
-    let btn_confirmar = button(text(tipo.texto_confirmar()).size(13).color(Color::WHITE))
-        .padding([8, 16])
-        .style(move |_, status| {
-            let mut bg = p.perigo;
-            if status == button::Status::Hovered {
-                bg.a = 0.85;
-            }
-            button::Style {
-                background: Some(bg.into()),
-                text_color: Color::WHITE,
-                border: Border {
-                    radius: 6.0.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }
-        })
-        .on_press(ao_confirmar);
-
-    let rodape = row![space().width(Length::Fill), btn_cancelar, btn_confirmar,]
-        .spacing(10)
-        .align_y(Alignment::Center);
-
-    let painel = container(
-        column![topo, corpo, space().height(Length::Fixed(6.0)), rodape]
-            .spacing(12)
-            .width(Length::Fixed(440.0)),
-    )
-    .padding(18)
-    .style(move |_| container::Style {
-        background: Some(p.elevado.into()),
-        border: Border {
-            color: p.borda,
-            width: 1.5,
-            radius: 10.0.into(),
-        },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.6),
-            offset: Vector::new(0.0, 6.0),
-            blur_radius: 18.0,
-        },
-        ..Default::default()
+            })
+            .into()
     });
-
-    container(painel)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Color::from_rgba(0.0, 0.0, 0.0, 0.65).into()),
-            ..Default::default()
-        })
-        .into()
+    let cartao = container(
+        column![row![
+            column![
+                text(tipo.titulo()).size(20).font(negrito()),
+                text(tipo.mensagem()).size(16).style(fraco),
+            ]
+            .spacing(8)
+            .padding(Padding::ZERO.top(8))
+            .width(Length::Fill),
+            fecha,
+        ]]
+        .extend(previa)
+        .push(
+            row![
+                botao("Cancelar", tema::botao_secundario, Msg::CancelaAcaoCritica),
+                botao(
+                    tipo.texto_confirmar(),
+                    if matches!(tipo, TipoConfirmacao::FixarMensagem { .. }) {
+                        tema::botao_primario
+                    } else {
+                        tema::botao_perigo
+                    },
+                    Msg::ConfirmaAcaoCritica
+                ),
+            ]
+            .spacing(8),
+        )
+        .spacing(24),
+    )
+    .padding(Padding::from(24).top(16))
+    .width(480)
+    .style(tema::flutuante);
+    ui::efeitos::janela_fechavel("confirmacao", cartao.into(), 0.65, Msg::CancelaAcaoCritica)
 }
 
 #[cfg(test)]
@@ -188,10 +181,11 @@ mod tests {
 
     #[test]
     fn testa_instanciacao_modal_confirmacao_sem_panico() {
-        let conf = TipoConfirmacao::SairChamada {
-            sala: "sala-teste".into(),
-        };
-        let cores = crate::tema::GRAFITE;
-        let _elem = modal_confirmacao::<()>(&conf, cores, (), ());
+        let _elem = modal_confirmacao(
+            &TipoConfirmacao::SairChamada {
+                sala: "sala-teste".into(),
+            },
+            None,
+        );
     }
 }

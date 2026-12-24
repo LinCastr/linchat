@@ -101,6 +101,9 @@ class PeerConnection : webrtc::PeerConnectionObserver {
 
   void restart_ice() const;
 
+  // Floor and restart point of the send bandwidth estimate, in bits/s.
+  void set_bitrate(int32_t min_bps, int32_t current_bps) const;
+
   std::shared_ptr<RtpTransceiver> add_transceiver(
       std::shared_ptr<MediaStreamTrack> track,
       RtpTransceiverInit init) const;

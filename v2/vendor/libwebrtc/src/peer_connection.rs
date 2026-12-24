@@ -189,6 +189,12 @@ impl PeerConnection {
         self.handle.restart_ice()
     }
 
+    /// Sets the floor of the send bandwidth estimate and restarts it at
+    /// `current_bps` (bits/s). Needs `0 < min_bps <= current_bps`.
+    pub fn set_bitrate(&self, min_bps: i32, current_bps: i32) {
+        self.handle.set_bitrate(min_bps, current_bps)
+    }
+
     pub fn connection_state(&self) -> PeerConnectionState {
         self.handle.connection_state()
     }

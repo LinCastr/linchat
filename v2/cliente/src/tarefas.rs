@@ -2,6 +2,15 @@
 
 use super::*;
 
+/// Who the saved session belongs to.
+pub(crate) fn pede_sessao(srv: &Servidor, token: &str) -> Task<Msg> {
+    let (srv, token) = (srv.clone(), token.to_string());
+    em_segundo_plano(
+        move || api::eu(&srv, &token).map_err(|e| format!("{e:#}")),
+        Msg::Sessao,
+    )
+}
+
 pub(crate) fn em_segundo_plano<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
     msg: impl Fn(T) -> Msg + Send + 'static,
@@ -73,7 +82,7 @@ pub(crate) fn baixa_gif(msg_id: String, url: String) -> Task<Msg> {
     )
 }
 
-pub(crate) fn baixa_previa_gif(url: String, previa_url: String) -> Task<Msg> {
+pub(crate) fn baixa_previa_gif(url: String) -> Task<Msg> {
     Task::perform(
         async move {
             tokio::task::spawn_blocking(move || {
@@ -81,7 +90,7 @@ pub(crate) fn baixa_previa_gif(url: String, previa_url: String) -> Task<Msg> {
                     .timeout_global(Some(std::time::Duration::from_secs(8)))
                     .build()
                     .into();
-                let r = ag.get(&previa_url).call();
+                let r = ag.get(&url).call();
                 match r {
                     Ok(mut resp) => {
                         let mut bytes = Vec::new();
@@ -101,7 +110,7 @@ pub(crate) fn baixa_previa_gif(url: String, previa_url: String) -> Task<Msg> {
             .flatten()
         },
         |res| match res {
-            Some((url, bytes)) => Msg::PreviaGifBaixada { url, bytes },
+            Some((url, bytes)) => Msg::Seletor(ui::seletor::SeletorMsg::Previa { url, bytes }),
             None => Msg::Nenhum,
         },
     )

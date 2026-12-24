@@ -25,12 +25,20 @@ pub struct PrefsConversas {
     /// Volume do toque de chamada (0–100).
     #[serde(default = "volume_toque_padrao")]
     pub volume_toque: u8,
+    /// Melody of a received call.
+    #[serde(default)]
+    pub melodia: crate::som::Melodia,
     /// Sons de retorno da chamada (mudo, fone, tela, quem assiste), só para você.
     #[serde(default = "verdadeiro")]
     pub sons_de_retorno: bool,
     /// Volume dos efeitos sonoros e soundboard (0–100).
     #[serde(default = "volume_efeitos_padrao")]
     pub volume_efeitos: u8,
+    /// Hear nobody's soundboard, or not that of these people (uid).
+    #[serde(default)]
+    pub soundboard_mudo: bool,
+    #[serde(default)]
+    pub sem_soundboard: HashSet<String>,
     /// Volume of voices and streams in calls (0–200%). Effects and notifications keep their own.
     #[serde(default = "cem")]
     pub volume_chamada: u16,
@@ -56,7 +64,7 @@ fn volume_efeitos_padrao() -> u8 {
 }
 
 fn arquivo() -> Option<PathBuf> {
-    let dirs = directories::ProjectDirs::from("", "", "lincast-chat")?;
+    let dirs = directories::ProjectDirs::from("", "", "linchat")?;
     Some(dirs.config_dir().join("conversas.json"))
 }
 
@@ -70,7 +78,10 @@ impl Default for PrefsConversas {
             som_do_toque: true,
             sons_de_retorno: true,
             volume_toque: 80,
+            melodia: Default::default(),
             volume_efeitos: crate::som::VOLUME_PADRAO,
+            soundboard_mudo: false,
+            sem_soundboard: HashSet::new(),
             volume_chamada: 100,
             altura_palco: None,
         }
@@ -81,6 +92,17 @@ impl PrefsConversas {
     /// `volume_chamada` as a gain (1.0 = 100%).
     pub fn volume_saida(&self) -> f32 {
         self.volume_chamada.min(200) as f32 / 100.0
+    }
+
+    /// Volume (0 to 100) at which I hear a sound somebody played: theirs, on my
+    /// scale of effects, whose default changes nothing. `None`: silenced.
+    pub fn volume_do_som(&self, uid: Option<&str>, vol: u8) -> Option<u8> {
+        if self.soundboard_mudo || uid.is_some_and(|u| self.sem_soundboard.contains(u)) {
+            return None;
+        }
+        let v =
+            u32::from(vol) * u32::from(self.volume_efeitos) / u32::from(crate::som::VOLUME_PADRAO);
+        Some(v.min(100) as u8)
     }
 
     pub fn carrega() -> Self {
@@ -136,6 +158,21 @@ mod testes {
         assert!(p.fechadas.contains("c2"));
         assert!(p.reabre("c2"));
         assert!(!p.reabre("c2"));
+    }
+
+    #[test]
+    fn soundboard_dos_outros() {
+        let mut p = PrefsConversas::default();
+        assert_eq!(p.volume_do_som(Some("a"), 70), Some(70));
+        p.volume_efeitos = 20;
+        assert_eq!(p.volume_do_som(None, 70), Some(35));
+        p.volume_efeitos = 100;
+        assert_eq!(p.volume_do_som(None, 70), Some(100));
+        p.sem_soundboard.insert("a".into());
+        assert_eq!(p.volume_do_som(Some("a"), 70), None);
+        assert!(p.volume_do_som(Some("b"), 70).is_some());
+        p.soundboard_mudo = true;
+        assert_eq!(p.volume_do_som(Some("b"), 70), None);
     }
 
     #[test]

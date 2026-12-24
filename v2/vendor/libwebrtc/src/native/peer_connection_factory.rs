@@ -38,10 +38,14 @@ lazy_static! {
 fn ensure_log_sink() {
     let mut log_sink = LOG_SINK.lock();
     if log_sink.is_none() {
-        *log_sink = Some(sys_rtc::ffi::new_log_sink(|msg, _| {
-            let msg = msg.strip_suffix("\r\n").or(msg.strip_suffix('\n')).unwrap_or(&msg);
-            log::debug!(target: "libwebrtc", "{}", msg);
-        }));
+        let verbose = log::log_enabled!(target: "libwebrtc", log::Level::Debug);
+        *log_sink = Some(sys_rtc::ffi::new_log_sink(
+            |msg, _| {
+                let msg = msg.strip_suffix("\r\n").or(msg.strip_suffix('\n')).unwrap_or(&msg);
+                log::debug!(target: "libwebrtc", "{}", msg);
+            },
+            verbose,
+        ));
     }
 }
 
@@ -293,6 +297,10 @@ impl PeerConnectionFactory {
     /// When disabled, WebRTC's calls to InitRecording/StartRecording will be no-ops.
     /// Use this when only using NativeAudioSource (no microphone capture needed).
     /// This prevents the microphone from interfering with the audio pipeline.
+    pub fn revive_platform_adm(&self) -> bool {
+        self.sys_handle.audio_device().revive_platform_adm()
+    }
+
     pub fn set_adm_recording_enabled(&self, enabled: bool) {
         self.sys_handle.audio_device().set_adm_recording_enabled(enabled)
     }

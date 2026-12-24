@@ -8,18 +8,17 @@
 //! app se atualiza: baixa o `.tar.gz`, confere o SHA-256 da release e troca os
 //! executáveis (`instala`), depois reabre.
 
-use iced::widget::{button, container, row, text};
+use crate::ui::fluido::button;
+use iced::widget::{container, row, text};
 use iced::{Alignment, Border, Element, Length};
 use serde::Deserialize;
 
 use crate::{Msg, negrito, tema};
 
-/// Repositório público de binários (a antiga `Valcones47/concord-premium-releases`
-/// foi transferida para cá). Ele guarda as releases da v1 (`v1.7.x`, assets
-/// `concord-premium-*`); o v2 só enxerga as que trazem asset `lincast-chat*`,
-/// senão `v1.7.4` pareceria "mais nova" que `0.1.0` e levaria o instalador do
-/// Electron a quem usa o v2.
-pub const REPO_RELEASES: &str = "LinCastr/lincast-chat-releases";
+/// Repositório público de binários. O antigo, `lincast-chat-releases`, continua
+/// existindo sem mudar de nome: o app até a 0.3.1 só aceita links dele, e é por
+/// lá que recebe a versão que troca o nome (ver `migracao.rs`).
+pub const REPO_RELEASES: &str = "LinCastr/linchat-releases";
 /// De quanto em quanto tempo rechecar, para quem deixa o app aberto por dias.
 pub const INTERVALO_RECHECAGEM_SEG: u64 = 6 * 60 * 60;
 
@@ -60,7 +59,7 @@ impl ReleaseGithub {
     fn eh_do_v2(&self) -> bool {
         self.assets
             .iter()
-            .any(|a| a.name.to_ascii_lowercase().starts_with("lincast-chat"))
+            .any(|a| a.name.to_ascii_lowercase().starts_with("linchat"))
     }
 }
 
@@ -105,7 +104,7 @@ pub fn interpreta_releases(json: &str, atual: &str) -> Option<InfoAtualizacao> {
             .iter()
             .find(|a| {
                 let n = a.name.to_ascii_lowercase();
-                n.starts_with("lincast-chat") && n.ends_with(fim) && n.contains("linux-x86_64")
+                n.starts_with("linchat") && n.ends_with(fim) && n.contains("linux-x86_64")
             })
             .and_then(|a| a.browser_download_url.clone())
             .filter(|u| url_permitida(u))
@@ -134,7 +133,7 @@ pub fn consulta_detalhada() -> Result<Option<InfoAtualizacao>, String> {
         .get(&format!(
             "https://api.github.com/repos/{REPO_RELEASES}/releases?per_page=20"
         ))
-        .header("User-Agent", "lincast-chat")
+        .header("User-Agent", "linchat")
         .header("Accept", "application/vnd.github+json")
         .call()
         .map_err(|e| format!("sem conexão com o GitHub ({e})"))?;
@@ -161,7 +160,7 @@ fn baixa(url: &str, destino: &std::path::Path, limite: u64) -> Result<(), String
         .into();
     let mut resp = ag
         .get(url)
-        .header("User-Agent", "lincast-chat")
+        .header("User-Agent", "linchat")
         .call()
         .map_err(|e| format!("falha no download ({e})"))?;
     let mut leitor = resp.body_mut().with_config().limit(limite).reader();
@@ -180,7 +179,10 @@ fn sha256_de(caminho: &std::path::Path) -> Result<String, String> {
 
 /// Troca `destino` por `origem` de forma atômica (copia ao lado e renomeia;
 /// o Linux deixa substituir um executável em uso).
-fn troca_arquivo(origem: &std::path::Path, destino: &std::path::Path) -> Result<(), String> {
+pub(crate) fn troca_arquivo(
+    origem: &std::path::Path,
+    destino: &std::path::Path,
+) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     let novo = destino.with_extension("novo");
     std::fs::copy(origem, &novo)
@@ -191,7 +193,7 @@ fn troca_arquivo(origem: &std::path::Path, destino: &std::path::Path) -> Result<
 }
 
 /// Bloqueante. Baixa o pacote da release, confere o SHA-256 e troca os dois
-/// executáveis (`lincast-chat` e `concord-audio`) ao lado do que está rodando.
+/// executáveis (`linchat` e `linchat-audio`) ao lado do que está rodando.
 /// Devolve a versão instalada. Qualquer falha deixa os executáveis como estavam.
 pub fn instala(info: &InfoAtualizacao) -> Result<String, String> {
     let (Some(pacote), Some(sha)) = (&info.pacote, &info.sha256) else {
@@ -204,7 +206,7 @@ pub fn instala(info: &InfoAtualizacao) -> Result<String, String> {
         .parent()
         .ok_or("não achei a pasta do app")?
         .to_path_buf();
-    let tmp = std::env::temp_dir().join(format!("lincast-update-{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("linchat-update-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
     let r = (|| {
@@ -235,29 +237,28 @@ pub fn instala(info: &InfoAtualizacao) -> Result<String, String> {
                 p.is_dir()
                     && p.file_name()
                         .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with("lincast-chat-"))
+                        .is_some_and(|n| n.starts_with("linchat-"))
             })
             .ok_or("pacote sem a pasta esperada")?;
         // Primeiro o auxiliar (o app principal é o último a mudar).
-        for nome in ["concord-audio", "lincast-chat"] {
+        for nome in ["linchat-audio", "linchat"] {
             let origem = pasta.join(nome);
             if !origem.is_file() {
                 return Err(format!("pacote sem o arquivo {nome}"));
             }
         }
-        troca_arquivo(&pasta.join("concord-audio"), &dir.join("concord-audio"))?;
-        troca_arquivo(&pasta.join("lincast-chat"), &exe)?;
+        troca_arquivo(&pasta.join("linchat-audio"), &dir.join("linchat-audio"))?;
+        troca_arquivo(&pasta.join("linchat"), &exe)?;
         // Se o pacote trouxer o ícone do sistema, atualiza também em ~/.local/share/icons
         let icone_origem = pasta.join("icone-256.png");
-        if icone_origem.is_file() {
-            if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
-                let destino_icone =
-                    home.join(".local/share/icons/hicolor/256x256/apps/lincast-chat.png");
-                if let Some(pai) = destino_icone.parent() {
-                    let _ = std::fs::create_dir_all(pai);
-                }
-                let _ = std::fs::copy(&icone_origem, &destino_icone);
+        if icone_origem.is_file()
+            && let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from)
+        {
+            let destino_icone = home.join(".local/share/icons/hicolor/256x256/apps/linchat.png");
+            if let Some(pai) = destino_icone.parent() {
+                let _ = std::fs::create_dir_all(pai);
             }
+            let _ = std::fs::copy(&icone_origem, &destino_icone);
         }
         Ok(info.versao.trim_start_matches(['v', 'V']).to_string())
     })();
@@ -265,10 +266,10 @@ pub fn instala(info: &InfoAtualizacao) -> Result<String, String> {
     r
 }
 
-/// Abre o app de novo (já atualizado). `LINCAST_ATUALIZADO` evita que o novo
+/// Abre o app de novo (já atualizado). `LINCHAT_ATUALIZADO` evita que o novo
 /// processo tente atualizar outra vez de cara.
 pub fn reabre() {
-    let Ok(atual) = std::env::current_exe() else {
+    let Some(atual) = executavel_atual() else {
         return;
     };
     let mut cmd = std::process::Command::new(&atual);
@@ -278,18 +279,33 @@ pub fn reabre() {
     } else if let Some(app) = exe_do_app() {
         cmd.arg(app);
     }
-    let _ = cmd.env("LINCAST_ATUALIZADO", "1").spawn();
+    let _ = cmd.env("LINCHAT_ATUALIZADO", "1").spawn();
+}
+
+/// Once the file is replaced by an update, Linux reports the running program as
+/// `/path/linchat (deleted)`; the new one is at the path without the suffix.
+fn executavel_atual() -> Option<std::path::PathBuf> {
+    let p = std::env::current_exe().ok()?;
+    Some(
+        match p.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+            Some(s) => s.into(),
+            None => p,
+        },
+    )
 }
 
 fn nome_e_do_app(p: &std::path::Path) -> bool {
-    p.file_name().and_then(|n| n.to_str()) == Some("lincast-chat")
+    matches!(
+        p.file_name().and_then(|n| n.to_str()),
+        Some("linchat" | "lincast-chat")
+    )
 }
 
 /// Caminho do executável do app que deve ser trocado. Aberto direto, é o
 /// `current_exe`. Aberto por wrapper (`ld.so app`), o `current_exe` é o carregador
 /// do sistema (nunca se troca), mas o `argv[0]` é o caminho do próprio app.
-fn exe_do_app() -> Option<std::path::PathBuf> {
-    let atual = std::env::current_exe().ok()?;
+pub(crate) fn exe_do_app() -> Option<std::path::PathBuf> {
+    let atual = executavel_atual()?;
     if nome_e_do_app(&atual) {
         return Some(atual);
     }
@@ -359,9 +375,9 @@ mod tests {
 
     #[test]
     fn release_traz_pacote_e_hash_so_do_repo_de_releases() {
-        let json = r#"[{"tag_name":"v9.0.0","html_url":"https://github.com/LinCastr/lincast-chat-releases/releases/tag/v9.0.0","assets":[
-          {"name":"lincast-chat-9.0.0-linux-x86_64.tar.gz","browser_download_url":"https://github.com/LinCastr/lincast-chat-releases/releases/download/v9.0.0/lincast-chat-9.0.0-linux-x86_64.tar.gz"},
-          {"name":"lincast-chat-9.0.0-linux-x86_64.tar.gz.sha256","browser_download_url":"https://evil.example/x.sha256"}]}]"#;
+        let json = r#"[{"tag_name":"v9.0.0","html_url":"https://github.com/LinCastr/linchat-releases/releases/tag/v9.0.0","assets":[
+          {"name":"linchat-9.0.0-linux-x86_64.tar.gz","browser_download_url":"https://github.com/LinCastr/linchat-releases/releases/download/v9.0.0/linchat-9.0.0-linux-x86_64.tar.gz"},
+          {"name":"linchat-9.0.0-linux-x86_64.tar.gz.sha256","browser_download_url":"https://evil.example/x.sha256"}]}]"#;
         let i = interpreta_releases(json, "0.1.0").unwrap();
         assert!(i.pacote.is_some());
         assert!(i.sha256.is_none(), "link fora do repositório é descartado");
@@ -379,7 +395,7 @@ mod tests {
         assert!(!eh_mais_nova("lixo", "0.1.0"));
     }
 
-    const REPO: &str = "https://github.com/LinCastr/lincast-chat-releases/releases/tag";
+    const REPO: &str = "https://github.com/LinCastr/linchat-releases/releases/tag";
 
     fn rel(tag: &str, asset: &str, extra: &str) -> String {
         format!(
@@ -389,7 +405,7 @@ mod tests {
 
     #[test]
     fn testa_interpreta_release_nova_do_v2() {
-        let j = format!("[{}]", rel("v0.2.0", "Lincast-Chat-x86_64.AppImage", ""));
+        let j = format!("[{}]", rel("v0.2.0", "Linchat-x86_64.AppImage", ""));
         let i = interpreta_releases(&j, "0.1.0").expect("há atualização");
         assert_eq!(i.versao, "v0.2.0");
         assert!(i.url.ends_with("v0.2.0"));
@@ -407,8 +423,8 @@ mod tests {
         let j = format!(
             "[{},{},{}]",
             rel("v1.7.4", "concord-premium-1.7.4.exe", ""),
-            rel("v0.2.0", "lincast-chat-0.2.0.tar.gz", ""),
-            rel("v0.3.0", "Lincast-Chat-x86_64.AppImage", "")
+            rel("v0.2.0", "linchat-0.2.0.tar.gz", ""),
+            rel("v0.3.0", "Linchat-x86_64.AppImage", "")
         );
         assert_eq!(interpreta_releases(&j, "0.1.0").unwrap().versao, "v0.3.0");
     }
@@ -417,13 +433,13 @@ mod tests {
     fn testa_ignora_rascunho_prerelease_e_versao_igual() {
         let rasc = format!(
             "[{}]",
-            rel("v9.0.0", "lincast-chat.AppImage", r#","draft":true"#)
+            rel("v9.0.0", "linchat.AppImage", r#","draft":true"#)
         );
         let pre = format!(
             "[{}]",
-            rel("v9.0.0", "lincast-chat.AppImage", r#","prerelease":true"#)
+            rel("v9.0.0", "linchat.AppImage", r#","prerelease":true"#)
         );
-        let igual = format!("[{}]", rel("v0.1.0", "lincast-chat.AppImage", ""));
+        let igual = format!("[{}]", rel("v0.1.0", "linchat.AppImage", ""));
         assert!(interpreta_releases(&rasc, "0.1.0").is_none());
         assert!(interpreta_releases(&pre, "0.1.0").is_none());
         assert!(interpreta_releases(&igual, "0.1.0").is_none());
@@ -433,7 +449,7 @@ mod tests {
 
     #[test]
     fn testa_url_fora_do_repo_vira_pagina_de_releases() {
-        let j = r#"[{"tag_name":"v0.2.0","html_url":"https://evil.example/x","assets":[{"name":"lincast-chat.AppImage"}]}]"#;
+        let j = r#"[{"tag_name":"v0.2.0","html_url":"https://evil.example/x","assets":[{"name":"linchat.AppImage"}]}]"#;
         let i = interpreta_releases(j, "0.1.0").unwrap();
         assert!(url_permitida(&i.url));
         assert!(!url_permitida("https://evil.example/x"));

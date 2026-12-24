@@ -11,8 +11,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-/// O identificador do app no portal e no Hyprland (`lincast-chat:mute`).
-pub const ID_DO_APP: &str = "lincast-chat";
+/// O identificador do app no portal e no Hyprland (`linchat:mute`).
+pub const ID_DO_APP: &str = "linchat";
 
 /// `(id, rótulo, combinação padrão)`. A ordem é a da tela.
 pub const ACOES: [(&str, &str, &str); 5] = [
@@ -31,7 +31,7 @@ pub struct Atalhos {
 }
 
 fn arquivo() -> Option<PathBuf> {
-    let dirs = directories::ProjectDirs::from("", "", "lincast-chat")?;
+    let dirs = directories::ProjectDirs::from("", "", "linchat")?;
     Some(dirs.config_dir().join("atalhos.json"))
 }
 
@@ -284,16 +284,32 @@ pub fn gatilho_para_portal(combo: &str) -> Option<String> {
     (!de_digitar && !combo.is_empty()).then(|| para_portal(combo))
 }
 
-/// A linha pronta para colar no `hyprland.conf`.
+/// Hyprland 0.55 and newer read `hyprland.lua` when there is one, and a line of
+/// the old format there breaks the whole file.
+pub fn hyprland_em_lua() -> bool {
+    directories::BaseDirs::new().is_some_and(|d| d.config_dir().join("hypr/hyprland.lua").exists())
+}
+
+/// A linha pronta para colar na configuração do Hyprland.
 ///
 /// O push-to-talk usa `bindn` (não consome a tecla): com `bind`, o Hyprland
 /// engole a tecla em todos os programas, e o padrão é o Espaço.
-pub fn linha_hyprland(acao: &str, combo: &str) -> String {
-    let bind = if acao == "ptt" { "bindn" } else { "bind" };
-    format!(
-        "{bind} = {}, global, {ID_DO_APP}:{acao}",
-        para_hyprland(combo)
-    )
+pub fn linha_hyprland(acao: &str, combo: &str, lua: bool) -> String {
+    let ptt = acao == "ptt";
+    let teclas = para_hyprland(combo);
+    if !lua {
+        let bind = if ptt { "bindn" } else { "bind" };
+        return format!("{bind} = {teclas}, global, {ID_DO_APP}:{acao}");
+    }
+    let (mods, tecla) = teclas.split_once(", ").unwrap_or(("", &teclas));
+    let teclas: Vec<&str> = mods.split_whitespace().chain([tecla]).collect();
+    let teclas = teclas.join(" + ");
+    let resto = if ptt {
+        ", { non_consuming = true }"
+    } else {
+        ""
+    };
+    format!("hl.bind(\"{teclas}\", hl.dsp.global(\"{ID_DO_APP}:{acao}\"){resto})")
 }
 
 #[cfg(test)]
@@ -342,12 +358,20 @@ mod testes {
         );
         assert_eq!(para_hyprland("NumLock"), ", Num_Lock");
         assert_eq!(
-            linha_hyprland("mute", "Ctrl + Shift + M"),
-            "bind = CTRL SHIFT, M, global, lincast-chat:mute"
+            linha_hyprland("mute", "Ctrl + Shift + M", false),
+            "bind = CTRL SHIFT, M, global, linchat:mute"
         );
         assert_eq!(
-            linha_hyprland("ptt", "Espaço"),
-            "bindn = , SPACE, global, lincast-chat:ptt"
+            linha_hyprland("ptt", "Espaço", false),
+            "bindn = , SPACE, global, linchat:ptt"
+        );
+        assert_eq!(
+            linha_hyprland("mute", "Ctrl + Shift + M", true),
+            r#"hl.bind("CTRL + SHIFT + M", hl.dsp.global("linchat:mute"))"#
+        );
+        assert_eq!(
+            linha_hyprland("ptt", "Espaço", true),
+            r#"hl.bind("SPACE", hl.dsp.global("linchat:ptt"), { non_consuming = true })"#
         );
     }
 

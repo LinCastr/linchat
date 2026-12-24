@@ -1,7 +1,8 @@
 //! Menu de contexto (botão direito, C5): em pessoa e em conversa da lista.
 
-use iced::widget::{Column, button, column, container, mouse_area, row, space, svg, text};
-use iced::{Alignment, Background, Border, Element, Length, Padding};
+use crate::ui::fluido::button;
+use iced::widget::{Column, column, container, mouse_area, row, space, svg, text};
+use iced::{Alignment, Background, Element, Length, Padding};
 
 use crate::{Msg, tema};
 
@@ -15,14 +16,14 @@ pub fn item<'a>(
     perigo: bool,
 ) -> Element<'a, Msg> {
     let c = tema::cores();
-    let cor = if perigo { c.perigo } else { c.texto };
+    let cor = if perigo { c.perigo_texto() } else { c.texto };
     button(
         row![
             svg(icone)
                 .width(16)
                 .height(16)
                 .style(tema::icone_cor(if perigo {
-                    c.perigo
+                    c.perigo_texto()
                 } else {
                     c.texto_medio
                 })),
@@ -33,15 +34,7 @@ pub fn item<'a>(
     )
     .width(Length::Fill)
     .padding([7, 10])
-    .style(move |_, st| button::Style {
-        background: matches!(st, button::Status::Hovered).then_some(Background::Color(c.forte)),
-        text_color: cor,
-        border: Border {
-            radius: tema::RAIO.into(),
-            ..Default::default()
-        },
-        ..Default::default()
-    })
+    .style(tema::item_de_lista)
     .on_press(msg)
     .into()
 }
@@ -88,19 +81,10 @@ pub fn sobre<'a>(
     itens: Column<'a, Msg>,
     padding: Padding,
 ) -> Element<'a, Msg> {
-    let c = tema::cores();
     let caixa = container(itens.spacing(1))
         .padding(6)
         .width(LARGURA)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(c.elevado)),
-            border: Border {
-                color: c.borda,
-                width: 1.0,
-                radius: tema::RAIO_GRANDE.into(),
-            },
-            ..Default::default()
-        });
+        .style(tema::flutuante);
     let fundo = mouse_area(container(space()).width(Length::Fill).height(Length::Fill))
         .on_press(Msg::FechaMenuContexto)
         .on_right_press(Msg::FechaMenuContexto);
@@ -125,26 +109,12 @@ pub fn coluna<'a>(itens: Vec<Element<'a, Msg>>) -> Column<'a, Msg> {
 pub fn sobre_cartao<'a>(
     base: Element<'a, Msg>,
     cartao: Element<'a, Msg>,
-    x: f32,
-    y: f32,
-    janela: iced::Size,
-    largura: f32,
-    altura: f32,
+    alvo: iced::Rectangle,
 ) -> Element<'a, Msg> {
-    let esq = (x + 10.0).min((janela.width - largura - 8.0).max(0.0));
-    let topo = (y - 20.0)
-        .min((janela.height - altura - 8.0).max(0.0))
-        .max(8.0);
     let fundo = mouse_area(container(space()).width(Length::Fill).height(Length::Fill))
         .on_press(Msg::FechaMenuContexto)
         .on_right_press(Msg::FechaMenuContexto);
-    let posicionado = container(crate::ui::efeitos::entrada("previa-perfil", cartao))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding(Padding {
-            top: topo,
-            left: esq,
-            ..Default::default()
-        });
-    iced::widget::stack([base, fundo.into(), posicionado.into()]).into()
+    let posicionado =
+        crate::ui::fluido::ao_lado(crate::ui::efeitos::entrada("previa-perfil", cartao), alvo);
+    iced::widget::stack([base, fundo.into(), posicionado]).into()
 }

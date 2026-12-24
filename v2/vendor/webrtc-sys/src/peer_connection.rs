@@ -196,6 +196,8 @@ pub mod ffi {
             on_complete: fn(ctx: Box<PeerContext>, error: RtcError),
         );
         fn restart_ice(self: &PeerConnection);
+
+        fn set_bitrate(self: &PeerConnection, min_bps: i32, current_bps: i32);
         fn current_local_description(self: &PeerConnection) -> UniquePtr<SessionDescription>;
         fn current_remote_description(self: &PeerConnection) -> UniquePtr<SessionDescription>;
         fn connection_state(self: &PeerConnection) -> PeerConnectionState;

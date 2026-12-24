@@ -1,7 +1,8 @@
 //! Popup do avatar (rodapé da coluna): banner, foto, status personalizado,
 //! nome, atividade e as ações da conta (print 3 do Discord).
 
-use iced::widget::{Column, button, column, container, image, row, space, stack, text};
+use crate::ui::fluido::button;
+use iced::widget::{Column, column, container, image, row, space, stack, text};
 use iced::{Alignment, Background, Border, ContentFit, Element, Length, Padding};
 
 use crate::api::{Atividade, StatusCustom};
@@ -30,7 +31,6 @@ fn linha<'a>(
     msg: Msg,
     cor_icone: iced::Color,
 ) -> Element<'a, Msg> {
-    let c = tema::cores();
     button(
         row![ico(icone, 16.0, cor_icone), text(rotulo).size(14)]
             .spacing(12)
@@ -38,16 +38,7 @@ fn linha<'a>(
     )
     .width(Length::Fill)
     .padding([9, 12])
-    .style(move |_, st| button::Style {
-        background: matches!(st, button::Status::Hovered | button::Status::Pressed)
-            .then_some(Background::Color(c.forte)),
-        text_color: c.texto,
-        border: Border {
-            radius: tema::RAIO.into(),
-            ..Default::default()
-        },
-        ..Default::default()
-    })
+    .style(tema::item_de_lista)
     .on_press(msg)
     .into()
 }
@@ -58,7 +49,7 @@ fn bloco<'a>(itens: Vec<Element<'a, Msg>>) -> Element<'a, Msg> {
         .padding(4)
         .width(Length::Fill)
         .style(move |_| container::Style {
-            background: Some(Background::Color(c.elevado)),
+            background: Some(Background::Color(tema::veu(c.texto, 0.05))),
             border: Border {
                 radius: tema::RAIO_GRANDE.into(),
                 ..Default::default()
@@ -71,102 +62,19 @@ fn bloco<'a>(itens: Vec<Element<'a, Msg>>) -> Element<'a, Msg> {
 pub fn popup<'a>(d: DadosPopup<'a>) -> Element<'a, Msg> {
     let c = tema::cores();
     let faz = |m: Msg| Msg::MenuFaz(Box::new(m));
-    let cor_banner = tema::cor_de_avatar(d.uid);
-    let banner: Element<'a, Msg> = match d.banner.and_then(avatar::handle_exibicao) {
-        Some(h) => image(h)
-            .width(Length::Fill)
-            .height(84)
-            .content_fit(ContentFit::Cover)
-            .into(),
-        None => container(space())
-            .width(Length::Fill)
-            .height(84)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(cor_banner)),
-                ..Default::default()
-            })
-            .into(),
-    };
-    // Banner e foto abrem o editor de perfil; o mouse em cima mostra o lápis.
-    let banner: Element<'a, Msg> = button(crate::ui::efeitos::com_lapis("pp-banner", banner, 0.0))
-        .padding(0)
-        .width(Length::Fill)
-        .style(tema::botao_transparente)
-        .on_press(faz(Msg::AbreEditarPerfil))
-        .into();
-    // Bolha de status personalizado ao lado da foto: "+" quando não há.
-    let custom = d.custom.filter(|s| !s.vencido());
-    let conteudo_bolha: Element<'a, Msg> = match custom {
-        Some(sc) => row![
-            text(sc.emoji.clone())
-                .size(13)
-                .font(crate::tema::FONTE_EMOJI),
-            text(sc.texto.clone()).size(12)
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center)
-        .into(),
-        None => row![
-            ico(icones::mais(), 12.0, c.texto_medio),
-            text("Definir status").size(12).style(fraco),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center)
-        .into(),
-    };
-    let bolha = button(conteudo_bolha)
-        .padding([6, 10])
-        .style(move |_, st| button::Style {
-            background: Some(Background::Color(
-                if matches!(st, button::Status::Hovered) {
-                    c.forte
-                } else {
-                    c.elevado
-                },
-            )),
-            text_color: c.texto,
-            border: Border {
-                radius: 14.0.into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .on_press(faz(Msg::AbreStatusCustom));
-    let topo = stack![
-        column![banner, space().height(44)],
-        container(
-            button(crate::ui::efeitos::com_lapis(
-                "pp-foto",
-                crate::ui::avatar::avatar_com(
-                    d.avatar,
-                    d.uid,
-                    d.nome,
-                    72.0,
-                    Some(d.status),
-                    c.lateral,
-                    crate::cosmeticos::de(d.uid)
-                        .decoracao
-                        .as_ref()
-                        .map(|x| x.arquivo.as_str()),
-                    true
-                ),
-                36.0,
-            ))
-            .padding(0)
-            .style(tema::botao_transparente)
-            .on_press(faz(Msg::AbreEditarPerfil))
-        )
-        .padding(Padding {
-            top: 48.0,
-            left: 16.0,
-            ..Default::default()
-        }),
-        container(bolha).padding(Padding {
-            top: 96.0,
-            left: 96.0,
-            ..Default::default()
-        }),
-    ];
+    let topo = topo_editavel(TopoEditavel {
+        prefixo: "pp",
+        uid: d.uid,
+        nome: d.nome,
+        avatar: d.avatar,
+        banner: d.banner,
+        cor: None,
+        status: Some(d.status),
+        custom: d.custom,
+        ao_banner: faz(Msg::AbreEditarPerfil),
+        ao_foto: faz(Msg::AbreEditarPerfil),
+        ao_status: faz(Msg::AbreStatusCustom),
+    });
     let atv = Sub::de_pessoa(None, d.atividade.as_ref(), "");
     let escolha = crate::cosmeticos::de(d.uid);
     let mut cabeca = column![crate::ui::nome::nome(
@@ -178,7 +86,7 @@ pub fn popup<'a>(d: DadosPopup<'a>) -> Element<'a, Msg> {
     )]
     .spacing(2);
     if let Some(u) = d.usuario {
-        cabeca = cabeca.push(text(format!("@{u}")).size(13).style(fraco));
+        cabeca = cabeca.push(text(u.to_string()).size(13));
     }
     if !atv.texto.is_empty() {
         cabeca = cabeca.push(sub_widget(&atv, 12.0, c.texto_medio));
@@ -270,9 +178,9 @@ pub fn popup<'a>(d: DadosPopup<'a>) -> Element<'a, Msg> {
             topo,
             container(column![cabeca, conta, conta2].spacing(10)).padding(Padding {
                 top: 0.0,
-                right: 12.0,
-                bottom: 12.0,
-                left: 12.0,
+                right: 16.0,
+                bottom: 16.0,
+                left: 16.0,
             }),
         ]
         .width(LARGURA)
@@ -283,10 +191,10 @@ pub fn popup<'a>(d: DadosPopup<'a>) -> Element<'a, Msg> {
     .style(move |_| container::Style {
         background: Some(fundo),
         border: Border {
-            color: c.borda,
-            width: 1.0,
             radius: tema::RAIO_GRANDE.into(),
+            ..Default::default()
         },
+        shadow: tema::sombra(),
         ..Default::default()
     })
     .into();
@@ -319,28 +227,155 @@ pub fn submenu_presenca<'a>(atual: &str) -> Element<'a, Msg> {
             .on_press(Msg::DefineStatus((*id).to_string())),
         );
     }
-    iced::widget::mouse_area(container(col).padding(6).width(210).style(move |_| {
-        container::Style {
-            background: Some(Background::Color(c.lateral)),
-            border: Border {
-                color: c.borda,
-                width: 1.0,
-                radius: tema::RAIO_GRANDE.into(),
-            },
-            shadow: iced::Shadow {
-                color: iced::Color::from_rgba(0.0, 0.0, 0.0, 0.4),
-                offset: iced::Vector::new(0.0, 4.0),
-                blur_radius: 14.0,
-            },
-            ..Default::default()
-        }
-    }))
-    .on_enter(Msg::PresencaHover(true))
-    .on_exit(Msg::PresencaHover(false))
-    .into()
+    iced::widget::mouse_area(container(col).padding(6).width(210).style(tema::flutuante))
+        .on_enter(Msg::PresencaHover(true))
+        .on_exit(Msg::PresencaHover(false))
+        .into()
 }
 
 /// Presença não tem fundo próprio: ela vive dentro do bloco de ações.
 fn bloco_presenca<'a>(itens: Vec<Element<'a, Msg>>) -> Element<'a, Msg> {
     Column::with_children(itens).spacing(1).into()
+}
+
+/// Banner, picture and status balloon that open their editors when clicked.
+pub struct TopoEditavel<'a> {
+    /// Keeps the hover of the popup and of the editor apart.
+    pub prefixo: &'static str,
+    pub uid: &'a str,
+    pub nome: &'a str,
+    pub avatar: Option<&'a str>,
+    pub banner: Option<&'a str>,
+    pub cor: Option<iced::Color>,
+    pub status: Option<&'a str>,
+    pub custom: Option<&'a StatusCustom>,
+    pub ao_banner: Msg,
+    pub ao_foto: Msg,
+    pub ao_status: Msg,
+}
+
+pub fn topo_editavel<'a>(d: TopoEditavel<'a>) -> Element<'a, Msg> {
+    let c = tema::cores();
+    let topo_redondo = iced::border::top(tema::RAIO_GRANDE);
+    let cor_banner = d
+        .cor
+        .unwrap_or_else(|| avatar::cor_da_pessoa(d.uid, d.avatar));
+    let banner: Element<'a, Msg> = match d.banner.and_then(avatar::handle_exibicao) {
+        Some(h) => image(h)
+            .width(Length::Fill)
+            .height(104)
+            .content_fit(ContentFit::Cover)
+            .border_radius(topo_redondo)
+            .into(),
+        None => container(space())
+            .width(Length::Fill)
+            .height(104)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(cor_banner)),
+                border: Border {
+                    radius: topo_redondo,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .into(),
+    };
+    // Banner e foto abrem o editor de perfil; o mouse em cima mostra o lápis.
+    let banner: Element<'a, Msg> = button(crate::ui::efeitos::com_lapis(
+        &format!("{}-banner", d.prefixo),
+        banner,
+        topo_redondo,
+    ))
+    .padding(0)
+    .width(Length::Fill)
+    .style(tema::botao_transparente)
+    .on_press(d.ao_banner)
+    .into();
+    // Bolha de status personalizado ao lado da foto: "+" quando não há.
+    let custom = d.custom.filter(|s| !s.vencido());
+    let conteudo_bolha: Element<'a, Msg> = match custom {
+        Some(sc) => row![
+            text(sc.emoji.clone())
+                .size(13)
+                .font(crate::tema::FONTE_EMOJI),
+            text(sc.texto.clone()).size(12)
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .into(),
+        None => row![
+            ico(icones::mais(), 12.0, c.texto_medio),
+            text("Definir status").size(12).style(fraco),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .into(),
+    };
+    let bolha = button(conteudo_bolha)
+        .padding([6, 10])
+        .style(move |_, st| button::Style {
+            background: Some(Background::Color(
+                if matches!(st, button::Status::Hovered) {
+                    c.forte
+                } else {
+                    tema::mistura(c.elevado, c.texto, 0.05)
+                },
+            )),
+            text_color: c.texto,
+            border: Border {
+                radius: 14.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .on_press(d.ao_status);
+    let anel = if crate::cosmeticos::de(d.uid).tema.is_some() {
+        iced::Color::TRANSPARENT
+    } else {
+        c.elevado
+    };
+    stack![
+        column![banner, space().height(48)],
+        container(
+            button(
+                container(crate::ui::efeitos::com_lapis(
+                    &format!("{}-foto", d.prefixo),
+                    crate::ui::avatar::avatar_com(
+                        d.avatar,
+                        d.uid,
+                        d.nome,
+                        80.0,
+                        d.status,
+                        c.elevado,
+                        crate::cosmeticos::de(d.uid)
+                            .decoracao
+                            .as_ref()
+                            .map(|x| x.arquivo.as_str()),
+                        true
+                    ),
+                    40.0,
+                ))
+                .padding(5)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(anel)),
+                    border: iced::border::rounded(45),
+                    ..Default::default()
+                })
+            )
+            .padding(0)
+            .style(tema::botao_transparente)
+            .on_press(d.ao_foto)
+        )
+        .padding(Padding {
+            top: 59.0,
+            left: 11.0,
+            ..Default::default()
+        }),
+        container(bolha).padding(Padding {
+            top: 114.0,
+            left: 108.0,
+            ..Default::default()
+        }),
+    ]
+    .into()
 }

@@ -18,22 +18,28 @@ impl App {
             iced::time::every(std::time::Duration::from_secs(10)).map(|_| Msg::VarreAtividade);
 
         let sub_tela = match &self.tela {
-            Tela::Salas(s) => {
-                // A lista de conversas chega pelo canal de avisos; só os
-                // amigos ainda são buscados de tempos em tempos.
-                if s.aba == AbaSalas::Amigos {
-                    iced::time::every(std::time::Duration::from_secs(6)).map(|_| Msg::CarregaAmigos)
-                } else {
-                    Subscription::none()
-                }
+            // A lista de conversas chega pelo canal de avisos; só os amigos
+            // ainda são buscados de tempos em tempos.
+            Tela::Salas(_) => {
+                iced::time::every(std::time::Duration::from_secs(6)).map(|_| Msg::CarregaAmigos)
             }
             Tela::Sala(s) => {
                 let sub_sala = sub_sala(s.entrada.clone());
 
-                let sub_tick = iced::time::every(std::time::Duration::from_millis(500))
-                    .map(|_| Msg::TickDigitando);
-
-                let mut subs = vec![sub_sala, sub_tick];
+                let mut subs = vec![sub_sala];
+                // Only while something here has a time to end: an idle
+                // conversation does not redraw.
+                if s.digitando_anunciado
+                    || !s.digitando_remotos.is_empty()
+                    || !s.reacoes_flutuantes.is_empty()
+                    || s.aviso_cutucada.is_some()
+                    || !s.enviando.is_empty()
+                {
+                    subs.push(
+                        iced::time::every(std::time::Duration::from_millis(500))
+                            .map(|_| Msg::TickDigitando),
+                    );
+                }
                 if s.roletas.animacao.is_some() {
                     subs.push(
                         iced::time::every(std::time::Duration::from_millis(16))
@@ -51,6 +57,15 @@ impl App {
             Subscription::none()
         };
 
+        // The clocks of a running game, on the board and in the chat.
+        let sub_xadrez = match &self.tela {
+            Tela::Sala(s) if ui::xadrez::relogio_anda(&s.entrada.sala) => {
+                iced::time::every(std::time::Duration::from_millis(100))
+                    .map(|_| Msg::Xadrez(ui::xadrez::XadrezMsg::Tique))
+            }
+            _ => Subscription::none(),
+        };
+
         let sub_presenca = if self.presenca_fecha_em.is_some() {
             iced::time::every(std::time::Duration::from_millis(80)).map(|_| Msg::PresencaTick)
         } else {
@@ -66,13 +81,17 @@ impl App {
         // 16 ms: os quadros das decorações duram 83 ms (12 fps) ou 50 ms; com
         // relógio de 33 ms cada quadro ficava 66 ou 99 ms na tela, alternando,
         // e a animação parecia travar.
-        let sub_anim_cosmeticos = if crate::cosmeticos::animando() {
+        // Like Discord, nothing plays in a window without focus: with a game in
+        // front, it would only cost.
+        let sub_anim_cosmeticos = if self.janela_focada && crate::cosmeticos::animando() {
             iced::time::every(std::time::Duration::from_millis(16)).map(|_| Msg::TickGif)
         } else {
             Subscription::none()
         };
 
-        let sub_gif = if crate::gifanim::animando() {
+        let sub_gif = if (self.janela_focada && crate::gifanim::animando())
+            || (self.janela_aberta && ui::envio::andando())
+        {
             iced::time::every(std::time::Duration::from_millis(50)).map(|_| Msg::TickGif)
         } else {
             Subscription::none()
@@ -92,7 +111,9 @@ impl App {
                     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
                     let cfg = ui::bandeja::carrega_config();
                     let bandeja = ui::bandeja::BandejaApp::novo(tx, cfg.minimizar_para_bandeja);
-                    match ksni::TrayMethods::spawn(bandeja).await {
+                    // Started with the session, the app may come before the bar.
+                    let bandeja = ksni::TrayMethods::assume_sni_available(bandeja, true);
+                    match bandeja.spawn().await {
                         Ok(handle) => {
                             let _ = output
                                 .send(Msg::BandejaIniciada(ui::bandeja::HandleBandeja(handle)))
@@ -118,14 +139,23 @@ impl App {
             sub_atualizacao,
             sub_tela,
             sub_atividade,
-            iced::event::listen().map(Msg::EventoIced),
+            iced::event::listen_with(|ev, status, id| {
+                (status == iced::event::Status::Ignored).then_some(Msg::EventoDe(id, ev))
+            }),
             sub_bandeja,
             sub_anim,
             sub_gif,
             sub_cosmeticos,
             sub_anim_cosmeticos,
             sub_presenca,
+            sub_xadrez,
             sub_toast,
+            Subscription::run_with((), ui::solta::eventos),
+            Subscription::run_with((), crate::instancia::eventos),
+            Subscription::run_with((), notifica::eventos),
+            self.escuta().map_or_else(Subscription::none, |e| {
+                Subscription::run_with(e, crate::escuta::eventos)
+            }),
         ];
         if let Some(c) = &self.chamada_ativa {
             subs.push(sub_sala(c.entrada.clone()));
@@ -137,7 +167,9 @@ impl App {
             );
         }
         // Em tela cheia, redesenha para os controles sumirem depois de 2s parado.
-        if matches!(&self.tela, Tela::Sala(s) if s.video_em_tela_cheia.is_some()) {
+        if matches!(&self.tela, Tela::Sala(s) if s.video_em_tela_cheia.is_some())
+            || self.janela_do_video.is_some()
+        {
             subs.push(
                 iced::time::every(std::time::Duration::from_millis(500)).map(|_| Msg::TickChamada),
             );
@@ -150,7 +182,7 @@ impl App {
                 .map(|(id, rotulo, _)| {
                     (
                         (*id).to_string(),
-                        format!("{rotulo} — Lincast Chat"),
+                        format!("{rotulo} — Linchat"),
                         atalhos::gatilho_para_portal(&self.atalhos.combo(id)),
                     )
                 })
@@ -331,7 +363,7 @@ impl App {
                         "Fechar conversa"
                     },
                     if c.tipo == "grupo" {
-                        Msg::SaiDoGrupo(id.clone())
+                        Msg::PedeSairDoGrupo(id.clone())
                     } else {
                         Msg::FechaConversa(id.clone())
                     },
@@ -348,7 +380,7 @@ impl App {
                     return base;
                 };
                 let minha = ui::chat::eh_minha_mensagem(msg, &s.entrada.nome, s.meu_uid.as_deref());
-                let fixada = s.mensagem_fixada.as_ref().is_some_and(|f| &f.id == id);
+                let fixada = s.fixadas.contains(id);
                 let faz = |m: Msg| Msg::MenuFaz(Box::new(m));
                 // Só o que a lista pede: copiar (texto, link, imagem), salvar
                 // imagem, fixar, responder, encaminhar, favoritar. Editar e
@@ -399,9 +431,9 @@ impl App {
                         "Fixar mensagem"
                     },
                     faz(if fixada {
-                        Msg::DesafixaChat
+                        Msg::DesafixaChat(id.clone())
                     } else {
-                        Msg::FixaChat(id.clone())
+                        Msg::PedeFixar(id.clone())
                     }),
                     false,
                 ));
@@ -542,6 +574,22 @@ impl App {
                     v.push(separador());
                 }
                 if !(minha && *de_tela) {
+                    let este = (dono.clone(), *de_tela);
+                    let solto = s.video_solto.as_ref() == Some(&este);
+                    v.push(item(
+                        if solto {
+                            icones::entrar()
+                        } else {
+                            icones::link_externo()
+                        },
+                        if solto {
+                            "Trazer de volta"
+                        } else {
+                            "Abrir em outra janela"
+                        },
+                        Msg::MenuFaz(Box::new(Msg::SoltaVideo((!solto).then_some(este)))),
+                        false,
+                    ));
                     v.push(item(
                         icones::maximizar(),
                         "Tela cheia",
@@ -603,27 +651,11 @@ impl App {
                 let Some((j, numero)) = jogador else {
                     return base;
                 };
-                ui::menu::sobre_cartao(
-                    base,
-                    ui::wordle::cartao_tentativas(j, numero),
-                    m.x,
-                    m.y,
-                    self.janela,
-                    ui::wordle::LARGURA_TENTATIVAS,
-                    ui::wordle::ALTURA_TENTATIVAS,
-                )
+                ui::menu::sobre_cartao(base, ui::wordle::cartao_tentativas(j, numero), m.ancora)
             }
             AlvoMenu::Previa { uid, nome, app } => {
                 if *app {
-                    return ui::menu::sobre_cartao(
-                        base,
-                        ui::previa::previa_app(nome),
-                        m.x,
-                        m.y,
-                        self.janela,
-                        ui::previa::LARGURA,
-                        ui::previa::ALTURA,
-                    );
+                    return ui::menu::sobre_cartao(base, ui::previa::previa_app(nome), m.ancora);
                 }
                 let conv = match &self.tela {
                     Tela::Sala(s) => self
@@ -644,6 +676,7 @@ impl App {
                     .unwrap_or(nome);
                 let usuario = membro.and_then(|x| x.usuario.as_deref());
                 let sou_eu = usuario.is_some() && usuario == meu_usuario;
+                let perfil = usuario.and_then(|u| self.previas.get(u));
                 let dados = ui::previa::DadosPrevia {
                     uid: uid_final,
                     nome: membro.map(|x| x.name.as_str()).unwrap_or(nome),
@@ -654,18 +687,30 @@ impl App {
                         .and_then(|x| x.cor.as_deref())
                         .and_then(ui::perfil::parse_hex_color),
                     status: membro.and_then(|x| x.status.as_deref()),
-                    bio: membro.and_then(|x| x.bio.as_deref()),
+                    bio: membro
+                        .and_then(|x| x.bio.as_deref())
+                        .or(perfil.and_then(|p| p.bio.as_deref())),
+                    custom: membro
+                        .and_then(|x| x.status_custom.as_ref())
+                        .or(perfil.and_then(|p| p.status_custom.as_ref())),
+                    perfil,
+                    chamada: self
+                        .avisos
+                        .conversas
+                        .iter()
+                        .find(|c| {
+                            self.avisos
+                                .chamadas
+                                .get(&c.id)
+                                .is_some_and(|d| d.iter().any(|u| u == uid_final))
+                        })
+                        .map(|c| (c.id.clone(), telas::nome_da_conversa(c, meu_usuario))),
                     sou_eu,
+                    atividade: perfil.and_then(|p| p.atividade.clone()),
+                    coluna: false,
+                    texto: &self.texto_da_previa,
                 };
-                ui::menu::sobre_cartao(
-                    base,
-                    ui::previa::previa(dados),
-                    m.x,
-                    m.y,
-                    self.janela,
-                    ui::previa::LARGURA,
-                    ui::previa::ALTURA,
-                )
+                ui::menu::sobre_cartao(base, ui::previa::previa(dados), m.ancora)
             }
             AlvoMenu::Pessoa { uid, usuario, nome } => {
                 let sala = match &self.tela {
@@ -693,7 +738,7 @@ impl App {
                     v.push(item(
                         icones::mensagem(),
                         "Mencionar",
-                        Msg::MencionaPessoa(alvo_perfil),
+                        Msg::MencionaPessoa(nome.clone()),
                         false,
                     ));
                 }
@@ -720,10 +765,43 @@ impl App {
                         false,
                     ));
                 }
+                let amigo = self
+                    .amigos_cache
+                    .as_ref()
+                    .is_some_and(|a| a.amigos.iter().any(|a| &a.uid == uid));
+                let pedido = self
+                    .amigos_cache
+                    .as_ref()
+                    .is_none_or(|a| a.enviados.iter().any(|a| &a.uid == uid));
+                if !sou_eu
+                    && !amigo
+                    && !pedido
+                    && let Some(usuario) = usuario
+                {
+                    v.push(item(
+                        icones::usuario_mais(),
+                        "Adicionar amigo",
+                        Msg::MenuFaz(Box::new(Msg::EnviaPedidoAmigoPorNome(usuario.clone()))),
+                        false,
+                    ));
+                }
                 let dentro = conv
                     .and_then(|c| self.avisos.chamadas.get(&c.id))
                     .is_some_and(|d| d.contains(uid));
                 let eu_na_chamada = sala.is_some_and(|s| s.na_chamada);
+                let ja_e_esta = eu_na_chamada && conv.is_some_and(|c| c.tipo != "grupo");
+                if amigo && !ja_e_esta {
+                    v.push(item(
+                        icones::chamada(),
+                        "Iniciar chamada de voz",
+                        Msg::AbreDm {
+                            uid: uid.clone(),
+                            nome: nome.clone(),
+                            ligar: true,
+                        },
+                        false,
+                    ));
+                }
                 if let (Some(c), true, false, false) = (conv, eu_na_chamada, dentro, sou_eu) {
                     let tocando = self
                         .avisos
@@ -762,14 +840,43 @@ impl App {
                             .padding([6, 10])
                             .into(),
                     );
+                    let sem = self.prefs_conversas.sem_soundboard.contains(uid);
+                    v.push(item(
+                        if sem {
+                            icones::volume()
+                        } else {
+                            icones::volume_mudo()
+                        },
+                        if sem {
+                            "Ouvir soundboard"
+                        } else {
+                            "Silenciar soundboard"
+                        },
+                        Msg::MenuFaz(Box::new(Msg::AlternaMuteSoundboardPessoa(uid.clone()))),
+                        false,
+                    ));
                 }
-                if let Some(c) = conv
-                    && c.tipo == "grupo"
-                    && !sou_eu
-                    && meu_uid_do(c, meu_usuario).as_deref() == c.dono.as_deref()
-                    && c.dono.is_some()
-                {
+                let remove = conv.is_some_and(|c| {
+                    c.tipo == "grupo"
+                        && !sou_eu
+                        && c.dono.is_some()
+                        && meu_uid_do(c, meu_usuario).as_deref() == c.dono.as_deref()
+                });
+                if amigo || remove {
                     v.push(separador());
+                }
+                if amigo {
+                    v.push(item(
+                        icones::expulsar(),
+                        "Desfazer amizade",
+                        Msg::PedeDesfazerAmizade {
+                            uid: uid.clone(),
+                            nome: nome.clone(),
+                        },
+                        true,
+                    ));
+                }
+                if let (Some(c), true) = (conv, remove) {
                     v.push(item(
                         icones::expulsar(),
                         "Remover do grupo",
@@ -811,14 +918,13 @@ impl App {
             desde: s.chamada_desde,
             com_camera: s.com_camera,
             apresentando: s.apresentando,
-            som_aberto: s.painel == Some(PainelFlutuante::Sons),
             falando: s.pessoas.iter().any(|p| p.id == s.meu_id && p.falando),
         });
         let mudo = sala_chamada.map(|s| s.mudo);
         let surdo = sala_chamada.map(|s| s.surdo);
         let (ativa, amigos_aberto) = match &self.tela {
             Tela::Sala(s) => (Some(s.entrada.sala.as_str()), false),
-            Tela::Salas(s) => (None, s.aba == AbaSalas::Amigos),
+            Tela::Salas(_) => (None, true),
             _ => (None, false),
         };
         ui::coluna::coluna(&ContextoColuna {
@@ -834,8 +940,13 @@ impl App {
                 Tela::Sala(s) => s.wordle.as_ref().map(|w| (s.titulo.as_str(), w.modo)),
                 _ => None,
             },
+            xadrez: match &self.tela {
+                Tela::Sala(s) => s.xadrez.as_ref(),
+                _ => None,
+            },
             mudo,
             surdo,
+            popup_voz: self.popup_voz.is_some(),
             prefs: &self.prefs_conversas,
         })
     }
@@ -845,11 +956,9 @@ impl App {
         crate::cosmeticos::novo_desenho();
         anim::inicio_quadro();
         let base: Element<'_, Msg> = match &self.tela {
-            Tela::Carregando => center(text("Abrindo…").style(fraco))
-                .style(tema::painel_principal)
-                .into(),
+            Tela::Carregando { sem_conexao } => tela_abrindo(*sem_conexao),
             Tela::Login(l) => tela_login(l, &self.srv),
-            Tela::Salas(s) => tela_salas(s, self.coluna()),
+            Tela::Salas(s) => tela_salas(s, self.coluna(), self.janela.width),
             Tela::Sala(s) => {
                 let meu_usuario = self.eu.as_ref().and_then(|e| e.usuario.as_deref());
                 let info = self
@@ -860,8 +969,16 @@ impl App {
                     .map(|conversa| ui::conversa::InfoConversa {
                         conversa,
                         meu_usuario,
+                        perfil: conversa
+                            .outra_pessoa(meu_usuario)
+                            .and_then(|m| self.previas.get(m.usuario.as_deref()?)),
                     });
-                s.view(self.coluna(), info.as_ref(), &self.avisos)
+                s.view(
+                    self.coluna(),
+                    info.as_ref(),
+                    &self.avisos,
+                    self.janela.width,
+                )
             }
         };
         // Popup do avatar: abre sobre a coluna, acima do rodapé do usuário.
@@ -936,20 +1053,17 @@ impl App {
         };
 
         let mut tela_final: Element<'_, Msg> = if let Some(aba_ativa) = self.modal_config {
-            let soundboard_mudo = if let Tela::Sala(s) = &self.tela {
-                s.soundboard.mudo_global
-            } else {
-                false
-            };
             let ctx = ui::configuracoes::ContextoConfiguracoes {
                 so_perfil: self.editar_perfil_janela,
+                busca: &self.busca_config,
+                secao: self.secao_config,
+                perfil_alterado: self.perfil_alterado(),
                 aba_ativa,
                 prefs: &self.prefs_conversas,
                 atalhos: &self.atalhos,
                 capturando_atalho: self.capturando_atalho.as_deref(),
                 aviso_atalho: self.aviso_atalho.as_deref(),
                 painel_audio: &self.painel_audio,
-                soundboard_mudo,
                 cameras: &self.cameras,
                 camera_selecionada: self.camera_selecionada,
                 espelhar_camera: self.espelhar_camera,
@@ -973,13 +1087,10 @@ impl App {
                 nome_atual: self.eu.as_ref().map(|e| e.name.as_str()).unwrap_or(""),
                 janela: self.janela,
                 jogos_reg: &self.jogos_reg,
-                jogos_reg_filtro: &self.jogos_reg_filtro,
-                processos_abertos: &self.processos_abertos,
                 jogos_reg_renomeando: self
                     .jogos_reg_renomeando
                     .as_ref()
                     .map(|(e, n)| (e.as_str(), n.as_str())),
-                jogos_reg_seletor_aberto: self.jogos_reg_seletor_aberto,
                 atualizacao_status: self.atualizacao_status.as_deref(),
                 atualizando: self.atualizando,
                 volume_mic: self.volume_mic,
@@ -1004,7 +1115,19 @@ impl App {
                 0.65,
                 Msg::FechaConfiguracoes,
             );
-            iced::widget::stack![base, backdrop].into()
+            let popup = self.popup_jogo.map(|p| {
+                ui::efeitos::popup_no_mouse(
+                    "popup-jogo",
+                    ui::configuracoes::popup_adicionar_jogo(
+                        &self.processos_abertos,
+                        &self.jogos_reg,
+                        &self.jogos_reg_filtro,
+                    ),
+                    p,
+                    Msg::JogosRegAlternaSeletor,
+                )
+            });
+            iced::widget::Stack::with_children([base, backdrop].into_iter().chain(popup)).into()
         } else if let Some(cartao) = &self.modal_outro_perfil {
             let relacao = if Some(cartao.usuario.as_str())
                 == self.eu.as_ref().and_then(|e| e.usuario.as_deref())
@@ -1029,14 +1152,10 @@ impl App {
                 relacao,
                 &self.ver_perfil,
                 self.avisos.meu_uid().unwrap_or(""),
+                &|uid| self.foto_de(uid),
             );
             let backdrop =
                 ui::efeitos::janela_fechavel("perfil", modal_content, 0.6, Msg::FechaModalPerfil);
-            iced::widget::stack![base, backdrop].into()
-        } else if self.painel_tema_aberto {
-            let modal_content =
-                ui::tema::modal_seletor_temas(&tema::tema_atual_id()).map(Msg::Tema);
-            let backdrop = ui::efeitos::janela("tema", modal_content, 0.6);
             iced::widget::stack![base, backdrop].into()
         } else if self.painel_diag_aberto {
             let mic = self
@@ -1065,7 +1184,8 @@ impl App {
                 .unwrap_or_else(|| "Padrão do sistema".into());
             let camera = self
                 .cameras
-                .get(self.camera_selecionada.unwrap_or(0))
+                .iter()
+                .find(|c| Some(c.indice) == self.camera_selecionada)
                 .map(|c| c.nome.clone())
                 .unwrap_or_else(|| "Nenhuma".into());
 
@@ -1129,7 +1249,11 @@ impl App {
                 Msg::FechaPainelDiagnostico,
                 Msg::AtualizaMetricasServidor,
             );
-            iced::widget::stack![base, modal_content].into()
+            iced::widget::stack![
+                base,
+                ui::efeitos::janela("diagnostico", modal_content, 0.65)
+            ]
+            .into()
         } else {
             base
         };
@@ -1141,7 +1265,11 @@ impl App {
                 Msg::MudaFiltroManual,
                 Msg::FechaManual,
             );
-            tela_final = iced::widget::stack![tela_final, modal_content].into();
+            tela_final = iced::widget::stack![
+                tela_final,
+                ui::efeitos::janela("manual", modal_content, 0.65)
+            ]
+            .into();
         }
 
         if let Some(e) = &self.erro_global {
@@ -1166,7 +1294,7 @@ impl App {
             });
             tela_final = iced::widget::stack![
                 tela_final,
-                container(faixa)
+                container(ui::efeitos::entrada_de("erro", faixa, (0.5, 1.0)))
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .align_y(Alignment::End)
@@ -1205,18 +1333,32 @@ impl App {
                 ui::grupo::ModoGrupo::Criar => Vec::new(),
             };
             let cands = ui::grupo::candidatos(amigos, &m.busca, &ja);
-            let modal = ui::grupo::modal(m, &cands, self.amigos_cache.is_none());
+            let modal = ui::grupo::modal(m, &cands, self.amigos_cache.is_none(), self.janela);
             tela_final = iced::widget::stack![tela_final, modal].into();
         }
 
         if let Some(tipo) = &self.modal_confirmacao {
-            let modal_content = ui::confirmacao::modal_confirmacao(
-                tipo,
-                tema::cores(),
-                Msg::ConfirmaAcaoCritica,
-                Msg::CancelaAcaoCritica,
-            );
-            tela_final = iced::widget::stack![tela_final, modal_content].into();
+            let previa = match (tipo, &self.tela) {
+                (ui::confirmacao::TipoConfirmacao::FixarMensagem { id }, Tela::Sala(s)) => {
+                    let c = self
+                        .avisos
+                        .conversas
+                        .iter()
+                        .find(|c| c.id == s.entrada.sala);
+                    let ctx = ui::achados::Contexto {
+                        membros: c.map_or(&[], |c| &c.membros),
+                        imagens: &s.imagens,
+                    };
+                    s.mensagens
+                        .iter()
+                        .find(|m| &m.id == id)
+                        .map(|m| ui::achados::mensagem(m, ctx, ""))
+                }
+                _ => None,
+            };
+            tela_final =
+                iced::widget::stack![tela_final, ui::confirmacao::modal_confirmacao(tipo, previa)]
+                    .into();
         }
 
         if let Some(m) = &self.modal_status_custom {
@@ -1232,13 +1374,27 @@ impl App {
             .into();
         }
 
+        if let Some(t) = &self.trocador {
+            let meu = self.eu.as_ref().and_then(|e| e.usuario.as_deref());
+            tela_final = iced::widget::stack![
+                tela_final,
+                ui::efeitos::janela_fechavel(
+                    "trocador",
+                    ui::trocador::modal(t, &self.destinos_do_trocador(), &self.avisos, meu),
+                    0.65,
+                    Msg::FechaTrocador,
+                )
+            ]
+            .into();
+        }
+
         if let Some(m) = &self.modal_encaminhar {
             let meu = self.eu.as_ref().and_then(|e| e.usuario.as_deref());
             tela_final = iced::widget::stack![
                 tela_final,
                 ui::efeitos::janela_fechavel(
                     "encaminhar",
-                    ui::encaminhar::modal(m, &self.avisos.conversas, meu),
+                    ui::encaminhar::modal(m, &self.avisos.conversas, meu, self.janela),
                     0.65,
                     Msg::FechaEncaminhar,
                 )
@@ -1274,7 +1430,10 @@ impl App {
                     .and_then(|e| e.perfil.as_ref())
                     .and_then(|p| p.cor.as_deref())
                     .and_then(ui::perfil::parse_hex_color)
-                    .unwrap_or_else(|| tema::cor_de_avatar(uid)),
+                    .unwrap_or_else(|| {
+                        let foto = e.and_then(|e| e.avatar.as_deref());
+                        crate::avatar::cor_da_pessoa(uid, foto)
+                    }),
                 escolha: &minha,
             };
             if let Some(l) = &self.loja {
@@ -1315,6 +1474,18 @@ impl App {
                 iced::widget::stack![tela_final, ui::toque::modal(t, destino, foto, pulso)].into();
         }
 
+        if self.arquivo_por_cima {
+            let conversa = match &self.tela {
+                Tela::Sala(s) => Some(s.titulo.as_str()),
+                _ => None,
+            };
+            tela_final = iced::widget::stack![
+                tela_final,
+                ui::efeitos::janela(ui::solta::JANELA, ui::solta::aviso(conversa), 0.7)
+            ]
+            .into();
+        }
+
         if let Some(j) = &self.modal_visao_jogo {
             tela_final =
                 iced::widget::stack![tela_final, ui::configuracoes::modal_visao_jogo(j)].into();
@@ -1325,20 +1496,27 @@ impl App {
         }
 
         if let Some(f) = &self.modal_foto {
-            // Imagem do chat: o quadro atual do GIF ou a própria imagem.
             let da_mensagem = match (&f.mensagem, &self.tela) {
                 (Some(id), Tela::Sala(s)) => {
-                    let chave = crate::gifanim::chave_mensagem(id);
-                    crate::gifanim::quadro_atual(&chave)
-                        .or_else(|| crate::gifanim::quadro_parado(&chave))
-                        .or_else(|| s.imagens.get(id).cloned())
-                        .map(|h| (h, chave))
+                    s.mensagens
+                        .iter()
+                        .find(|m| &m.id == id)
+                        .map(|m| ui::visualizador::DaMensagem {
+                            mensagem: m,
+                            membros: self
+                                .avisos
+                                .conversas
+                                .iter()
+                                .find(|c| c.id == s.entrada.sala)
+                                .map_or(&[], |c| &c.membros),
+                            arquivo: s.imagens.get(id),
+                        })
                 }
                 _ => None,
             };
             tela_final = iced::widget::stack![
                 tela_final,
-                ui::perfil::modal_visualizador_foto(f, da_mensagem)
+                ui::visualizador::visualizador(f, da_mensagem, self.janela)
             ]
             .into();
         }

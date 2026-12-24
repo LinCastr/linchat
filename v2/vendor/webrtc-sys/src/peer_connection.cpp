@@ -44,6 +44,13 @@ webrtc::PeerConnectionInterface::RTCConfiguration to_native_rtc_configuration(
     for (auto url : item.urls)
       ice_server.urls.emplace_back(url.c_str());
 
+    // Linchat: WebRTC brings its own list of certificate authorities, without
+    // the one of the relay (Let's Encrypt), and `turns:` never connected. The
+    // TLS is only there to look like HTTPS to a firewall: the media inside is
+    // already encrypted end to end and the password never travels.
+    ice_server.tls_cert_policy =
+        webrtc::PeerConnectionInterface::kTlsCertPolicyInsecureNoCheck;
+
     rtc_config.servers.push_back(ice_server);
   }
 
@@ -56,6 +63,14 @@ webrtc::PeerConnectionInterface::RTCConfiguration to_native_rtc_configuration(
           config.ice_transport_type);
 
   rtc_config.enable_sctp_snap = config.enable_sctp_snap;
+
+  // Linchat: every new connection makes all the others gather again, and the
+  // TCP candidates are added again each time (UDP ones are not). With six
+  // people the first connection was checking 7000 pairs, the network thread
+  // took a whole core and video and voice stalled. Direct TCP between two homes
+  // does not get through anyway; the relay over TCP/TLS is not affected.
+  rtc_config.tcp_candidate_policy =
+      webrtc::PeerConnectionInterface::kTcpCandidatePolicyDisabled;
 
   return rtc_config;
 }
@@ -164,6 +179,16 @@ void PeerConnection::set_remote_description(
 
 void PeerConnection::restart_ice() const {
   peer_connection_->RestartIce();
+}
+
+void PeerConnection::set_bitrate(int32_t min_bps, int32_t current_bps) const {
+  webrtc::BitrateSettings settings;
+  settings.min_bitrate_bps = min_bps;
+  settings.start_bitrate_bps = current_bps;
+  auto err = peer_connection_->SetBitrate(settings);
+  if (!err.ok()) {
+    RTC_LOG(LS_WARNING) << "SetBitrate failed: " << err.message();
+  }
 }
 
 void PeerConnection::add_ice_candidate(

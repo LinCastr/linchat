@@ -1,6 +1,6 @@
 //! Persistência de volumes individuais por participante.
 //!
-//! Guarda em `~/.config/lincast-chat/volumes.json` um mapa de chave -> volume (0.0 a 2.0).
+//! Guarda em `~/.config/linchat/volumes.json` um mapa de chave -> volume (0.0 a 2.0).
 //! A chave é o `uid` da conta quando disponível, ou o `nome` como fallback (mesma regra da v1).
 //! Áudio de transmissão de tela usa o sufixo `::tela`.
 
@@ -12,7 +12,7 @@ const PADRAO: f32 = 1.0;
 pub const MAXIMO: f32 = 4.0;
 
 fn arquivo_volumes() -> Option<PathBuf> {
-    let novo_dir = directories::ProjectDirs::from("", "", "lincast-chat")?;
+    let novo_dir = directories::ProjectDirs::from("", "", "linchat")?;
     let novo_arq = novo_dir.config_dir().join("volumes.json");
 
     if !novo_arq.exists()

@@ -31,19 +31,27 @@ impl Captura {
     }
 }
 
-/// Abre o seletor do sistema e espera a primeira imagem. Devolve `None` se a
-/// pessoa cancelar ou se o portal não existir.
+/// Why there is no capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Falha {
+    /// The person closed the picker.
+    Cancelada,
+    /// No portal, or it did not deliver any image.
+    Indisponivel,
+}
+
 /// Quadro de prévia local: largura, altura e RGBA.
 pub type QuadroPrevia = (u32, u32, Vec<u8>);
 
+/// Abre o seletor do sistema e espera a primeira imagem.
 pub fn inicia(
     fps: u32,
     cursor: bool,
     x11: bool,
     previa: Option<tokio::sync::mpsc::UnboundedSender<QuadroPrevia>>,
     ao_terminar: Option<Box<dyn FnOnce() + Send>>,
-) -> Option<Captura> {
-    let (tx_res, rx_res) = mpsc::channel::<Option<VideoResolution>>();
+) -> Result<Captura, Falha> {
+    let (tx_res, rx_res) = mpsc::channel::<Result<VideoResolution, Falha>>();
     let (tx_parar, rx_parar) = mpsc::channel::<()>();
     let fonte: Arc<Mutex<Option<NativeVideoSource>>> = Arc::default();
     let quadros: Arc<Mutex<u64>> = Arc::default();
@@ -66,10 +74,10 @@ pub fn inicia(
 
     // O diálogo do portal fica esperando a pessoa; não há prazo aqui de
     // propósito — quem escolhe a janela está olhando pra tela.
-    let resolucao = rx_res.recv().ok().flatten()?;
+    let resolucao = rx_res.recv().unwrap_or(Err(Falha::Indisponivel))?;
     let nova = NativeVideoSource::new(resolucao.clone(), true);
     *fonte.lock().unwrap() = Some(nova.clone());
-    Some(Captura {
+    Ok(Captura {
         fonte: nova,
         resolucao,
         parar: tx_parar,
@@ -214,7 +222,7 @@ fn reduz_para_previa(dados: &[u8], stride: u32, w: u32, h: u32) -> Option<Quadro
 struct Entrega {
     avisou: bool,
     ultima_previa: std::time::Instant,
-    tx_res: mpsc::Sender<Option<VideoResolution>>,
+    tx_res: mpsc::Sender<Result<VideoResolution, Falha>>,
     quadro: VideoFrame<I420Buffer>,
     fonte: Arc<Mutex<Option<NativeVideoSource>>>,
     quadros: Arc<Mutex<u64>>,
@@ -223,7 +231,7 @@ struct Entrega {
 
 impl Entrega {
     fn nova(
-        tx_res: mpsc::Sender<Option<VideoResolution>>,
+        tx_res: mpsc::Sender<Result<VideoResolution, Falha>>,
         fonte: Arc<Mutex<Option<NativeVideoSource>>>,
         quadros: Arc<Mutex<u64>>,
         previa: Option<tokio::sync::mpsc::UnboundedSender<QuadroPrevia>>,
@@ -245,9 +253,9 @@ impl Entrega {
     }
 
     /// A captura falhou de vez (avisa uma vez só quem está esperando).
-    fn falhou(&mut self) {
+    fn falhou(&mut self, falha: Falha) {
         if !self.avisou {
-            let _ = self.tx_res.send(None);
+            let _ = self.tx_res.send(Err(falha));
             self.avisou = true;
         }
     }
@@ -258,7 +266,7 @@ impl Entrega {
         }
         if !self.avisou {
             log::info!("[tela] primeira imagem: {w}x{h}");
-            let _ = self.tx_res.send(Some(VideoResolution {
+            let _ = self.tx_res.send(Ok(VideoResolution {
                 width: w as u32,
                 height: h as u32,
             }));
@@ -324,7 +332,7 @@ fn laco_do_portal(
         Ok(p) => p,
         Err(e) if e.downcast_ref::<crate::portal_tela::Cancelado>().is_some() => {
             log::info!("[tela] a pessoa cancelou o seletor do sistema");
-            ent.falhou();
+            ent.falhou(Falha::Cancelada);
             return true;
         }
         Err(e) => {
@@ -423,17 +431,23 @@ fn laco_do_capturador(
         return false;
     }
 
-    let intervalo = Duration::from_millis(1000 / fps.clamp(1, 60) as u64);
+    let intervalo = Duration::from_micros(1_000_000 / u64::from(fps.clamp(1, 60)));
+    // Fixed schedule: waiting a whole interval after each capture lost its time.
+    let mut proxima = std::time::Instant::now() + intervalo;
     loop {
         if falhou_permanente.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
-        match rx_parar.recv_timeout(intervalo) {
+        let agora = std::time::Instant::now();
+        match rx_parar.recv_timeout(proxima.saturating_duration_since(agora)) {
             Ok(()) | Err(RecvTimeoutError::Disconnected) => {
                 log::info!("[tela] captura encerrada");
                 return true;
             }
-            Err(RecvTimeoutError::Timeout) => capturador.capture_frame(),
+            Err(RecvTimeoutError::Timeout) => {
+                proxima = (proxima + intervalo).max(agora);
+                capturador.capture_frame();
+            }
         }
     }
     recebeu.load(std::sync::atomic::Ordering::Relaxed)
@@ -444,7 +458,7 @@ fn laco(
     fps: u32,
     cursor: bool,
     x11: bool,
-    tx_res: mpsc::Sender<Option<VideoResolution>>,
+    tx_res: mpsc::Sender<Result<VideoResolution, Falha>>,
     rx_parar: mpsc::Receiver<()>,
     fonte: Arc<Mutex<Option<NativeVideoSource>>>,
     quadros: Arc<Mutex<u64>>,
@@ -465,13 +479,15 @@ fn laco(
     if laco_do_capturador(fps, cursor, x11, &rx_parar, ent.clone()) {
         return;
     }
-    if !x11 && std::env::var_os("DISPLAY").is_some() {
-        log::info!("[tela] portal indisponível; tentando captura X11 via DISPLAY");
-        if laco_do_capturador(fps, cursor, true, &rx_parar, ent.clone()) {
-            return;
-        }
+    // Only for tests without a portal. On a real Wayland session this shared
+    // XWayland's windows right after the person cancelled the picker.
+    if !x11
+        && std::env::var_os("LINCHAT_TELA_X11").is_some()
+        && laco_do_capturador(fps, cursor, true, &rx_parar, ent.clone())
+    {
+        return;
     }
-    ent.lock().unwrap().falhou();
+    ent.lock().unwrap().falhou(Falha::Indisponivel);
 }
 
 #[cfg(test)]

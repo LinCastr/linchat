@@ -98,7 +98,8 @@ class RtcRuntime : public std::enable_shared_from_this<RtcRuntime> {
 
 class LogSink : public webrtc::LogSink {
  public:
-  LogSink(rust::Fn<void(rust::String message, LoggingSeverity severity)> fnc);
+  LogSink(rust::Fn<void(rust::String message, LoggingSeverity severity)> fnc,
+          bool verbose);
   ~LogSink();
 
   void OnLogMessage(const std::string& message,
@@ -111,9 +112,13 @@ class LogSink : public webrtc::LogSink {
 };
 
 std::unique_ptr<LogSink> new_log_sink(
-    rust::Fn<void(rust::String, LoggingSeverity)> fnc);
+    rust::Fn<void(rust::String, LoggingSeverity)> fnc,
+    bool verbose);
 
 rust::String create_random_uuid();
+
+// Linchat: see `MicGate` in adm_proxy.h.
+void set_mic_gate(float level);
 
 rust::Vec<VideoEncoderBackend> video_encoder_backend_list();
 

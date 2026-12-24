@@ -1,7 +1,8 @@
 //! Listas de jogos do perfil: favorito, "jogos que eu gosto" e "quero jogar".
 //! Escolhidas à mão (busca no SteamGridDB feita pelo servidor), com capa.
 
-use iced::widget::{Column, Row, button, column, container, row, space, stack, text, text_input};
+use crate::ui::fluido::button;
+use iced::widget::{Column, Row, column, container, row, stack, text, text_input};
 use iced::{Alignment, Background, Border, ContentFit, Element, Length};
 
 use crate::api::{JogoLista, ListasJogos, MAX_JOGOS_POR_LISTA, capa_url};
@@ -67,8 +68,8 @@ impl EdicaoJogos {
     }
 }
 
-const LARG: f32 = 72.0;
-const ALT: f32 = 108.0;
+const LARG: f32 = 87.0;
+const ALT: f32 = 116.0;
 
 fn capa<'a>(j: &'a JogoLista) -> Element<'a, Msg> {
     let c = tema::cores();
@@ -86,11 +87,10 @@ fn capa<'a>(j: &'a JogoLista) -> Element<'a, Msg> {
             .align_x(Alignment::Center)
             .align_y(Alignment::Center)
             .style(move |_| container::Style {
-                background: Some(Background::Color(c.elevado)),
+                background: Some(Background::Color(c.forte)),
                 border: Border {
-                    color: c.borda,
-                    width: 1.0,
                     radius: tema::RAIO_GRANDE.into(),
+                    ..Default::default()
                 },
                 ..Default::default()
             })
@@ -139,109 +139,92 @@ fn tile<'a>(j: &'a JogoLista, lista: ListaJogo, editavel: bool) -> Element<'a, M
     }
 }
 
-fn secao<'a>(
-    lista: ListaJogo,
-    jogos: &'a [JogoLista],
-    editavel: bool,
-    vazio: &'static str,
-) -> Element<'a, Msg> {
-    let mut cab = row![text(lista.titulo()).size(13).font(negrito())]
-        .spacing(8)
-        .align_y(Alignment::Center);
-    if lista != ListaJogo::Favorito {
-        cab = cab.push(
-            text(format!("{}/{}", jogos.len(), MAX_JOGOS_POR_LISTA))
-                .size(11)
-                .style(fraco),
-        );
+fn secao<'a>(lista: ListaJogo, jogos: &'a [JogoLista], editavel: bool) -> Option<Element<'a, Msg>> {
+    if jogos.is_empty() && !editavel {
+        return None;
     }
-    let mut col = column![cab].spacing(10);
-    if jogos.is_empty() {
-        col = col.push(text(vazio).size(12).style(fraco));
+    let corpo: Element<'a, Msg> = if jogos.is_empty() {
+        text("Adicione jogos pela busca acima.")
+            .size(12)
+            .style(fraco)
+            .into()
     } else {
-        let mut linha = Row::new().spacing(10);
+        let mut linha = Row::new().spacing(14);
         for j in jogos {
             linha = linha.push(tile(j, lista, editavel));
         }
-        col = col.push(linha.wrap().vertical_spacing(12));
-    }
-    col.into()
+        linha.wrap().vertical_spacing(14).into()
+    };
+    let dica = if editavel {
+        format!("{} de {}", jogos.len(), MAX_JOGOS_POR_LISTA)
+    } else if jogos.len() == 1 {
+        "1 jogo".into()
+    } else {
+        format!("{} jogos", jogos.len())
+    };
+    Some(crate::ui::perfil::bloco_perfil(
+        lista.titulo().into(),
+        Some(dica),
+        corpo,
+    ))
 }
 
 /// As três listas, para ver (perfil de alguém) ou editar (o meu).
 pub fn blocos<'a>(listas: &'a ListasJogos, editavel: bool) -> Element<'a, Msg> {
     let c = tema::cores();
-    let mut col = Column::new().spacing(18);
-    let fav_el: Element<'a, Msg> = match &listas.favorito {
-        Some(j) => {
-            let mut info = column![
-                text("Jogo favorito").size(12).style(fraco),
-                text(j.nome.as_str()).size(16).font(negrito()),
-            ]
-            .spacing(4)
+    let mut col = Column::new().spacing(12);
+    if let Some(j) = &listas.favorito {
+        let mut info = column![text(j.nome.as_str()).size(16).font(negrito())]
+            .spacing(8)
             .width(Length::Fill);
-            if editavel {
-                info = info.push(
-                    button(text("Remover dos favoritos").size(11))
-                        .padding([4, 8])
-                        .style(tema::botao_secundario)
-                        .on_press(Msg::JogoRemove(ListaJogo::Favorito, j.id)),
-                );
-            }
-            container(row![capa(j), info,].spacing(14).align_y(Alignment::Center))
-                .padding(12)
-                .width(Length::Fill)
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(c.elevado)),
-                    border: Border {
-                        color: c.borda,
-                        width: 1.0,
-                        radius: tema::RAIO_GRANDE.into(),
-                    },
-                    ..Default::default()
-                })
-                .into()
+        if editavel {
+            info = info.push(
+                button(text("Remover dos favoritos").size(12))
+                    .padding([5, 10])
+                    .style(tema::botao_secundario)
+                    .on_press(Msg::JogoRemove(ListaJogo::Favorito, j.id)),
+            );
         }
-        None => column![
-            text(ListaJogo::Favorito.titulo()).size(13).font(negrito()),
-            text(if editavel {
-                "Escolha 1 jogo na busca abaixo."
-            } else {
-                "Nenhum jogo favorito."
-            })
-            .size(12)
-            .style(fraco),
-        ]
-        .spacing(8)
-        .into(),
-    };
-    col = col.push(fav_el);
-    col = col.push(secao(
-        ListaJogo::Gosto,
-        &listas.gosto,
-        editavel,
-        if editavel {
-            "Adicione jogos pela busca abaixo."
-        } else {
-            "Nenhum jogo ainda."
-        },
-    ));
-    col = col.push(secao(
-        ListaJogo::Quero,
-        &listas.quero,
-        editavel,
-        if editavel {
-            "Adicione jogos pela busca abaixo."
-        } else {
-            "Nenhum jogo ainda."
-        },
-    ));
+        col = col.push(crate::ui::perfil::bloco_perfil(
+            ListaJogo::Favorito.titulo().into(),
+            None,
+            row![capa(j), info]
+                .spacing(16)
+                .align_y(Alignment::Center)
+                .into(),
+        ));
+    } else if editavel {
+        col = col.push(crate::ui::perfil::bloco_perfil(
+            ListaJogo::Favorito.titulo().into(),
+            None,
+            text("Escolha 1 jogo na busca acima.")
+                .size(12)
+                .style(fraco)
+                .into(),
+        ));
+    }
+    col = col.extend(secao(ListaJogo::Gosto, &listas.gosto, editavel));
+    col = col.extend(secao(ListaJogo::Quero, &listas.quero, editavel));
+    if !editavel && listas.favorito.is_none() && listas.gosto.is_empty() && listas.quero.is_empty()
+    {
+        return container(
+            column![
+                ico(icones::controle(), 40.0, c.forte),
+                text("Nenhum jogo no perfil ainda.").size(14).style(fraco),
+            ]
+            .spacing(12)
+            .align_x(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([56, 24])
+        .align_x(Alignment::Center)
+        .into();
+    }
     col.into()
 }
 
 /// Editor: as listas com "×" e a busca por nome com botões para escolher a lista.
 pub fn editor<'a>(ed: &'a EdicaoJogos) -> Element<'a, Msg> {
-    let c = tema::cores();
     let busca = row![
         text_input("Buscar um jogo pelo nome…", &ed.busca)
             .on_input(Msg::JogosBuscaInput)
@@ -257,16 +240,7 @@ pub fn editor<'a>(ed: &'a EdicaoJogos) -> Element<'a, Msg> {
             ),
     ]
     .spacing(8);
-    let mut col = column![
-        text("JOGOS NO PERFIL")
-            .size(tema::TEXTO_ROTULO)
-            .font(negrito())
-            .style(fraco),
-        blocos(&ed.listas, true),
-        space().height(4),
-        busca,
-    ]
-    .spacing(12);
+    let mut col = column![text("Jogos no perfil").size(14).font(negrito()), busca,].spacing(12);
     if let Some(e) = &ed.erro {
         col = col.push(text(e.as_str()).size(12).style(crate::texto_perigo));
     }
@@ -289,18 +263,10 @@ pub fn editor<'a>(ed: &'a EdicaoJogos) -> Element<'a, Msg> {
                 .align_y(Alignment::Center),
             )
             .padding([6, 10])
-            .style(move |_| container::Style {
-                background: Some(Background::Color(c.lateral)),
-                border: Border {
-                    color: c.borda,
-                    width: 1.0,
-                    radius: tema::RAIO.into(),
-                },
-                ..Default::default()
-            }),
+            .style(tema::painel_elevado),
         );
     }
-    col.into()
+    col.push(blocos(&ed.listas, true)).into()
 }
 
 #[cfg(test)]

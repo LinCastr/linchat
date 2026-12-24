@@ -27,7 +27,7 @@ pub struct RtcAudioTrack {
 impl RtcAudioTrack {
     media_stream_track!();
 
-    /// Lincast: playout gain of a remote track (1.0 = 100%, up to 10.0).
+    /// Linchat: playout gain of a remote track (1.0 = 100%, up to 10.0).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn set_volume(&self, volume: f64) {
         self.handle.set_volume(volume);

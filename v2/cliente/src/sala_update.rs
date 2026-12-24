@@ -14,33 +14,73 @@ impl SalaAberta {
         };
     }
 
-    /// Abre a aba de GIFs: busca os em alta na primeira vez.
-    fn carrega_gifs_se_preciso(&mut self) -> Task<Msg> {
-        if !self.resultados_gif.is_empty() || self.buscando_gif {
-            return Task::none();
-        }
-        self.buscando_gif = true;
-        self.erro_gif = None;
-        let (srv, token, busca) = (
-            self.entrada.servidor.clone(),
-            self.entrada.token.clone(),
-            self.busca_gif.clone(),
-        );
-        em_segundo_plano(
-            move || api::busca_gifs(&srv, &token, &busca).map_err(|e| format!("{e:#}")),
-            Msg::GifsCarregados,
-        )
-    }
-
     pub(crate) fn manda(&self, c: Comando) {
         if let Some(tx) = &self.comandos {
             let _ = tx.send(c);
         }
     }
 
+    /// A plain message, with nothing attached.
+    pub(crate) fn manda_texto(&mut self, texto: String) {
+        self.manda_mensagem(texto, None, None, None, None);
+    }
+
+    /// Sends to the conversation and keeps it as "sending" until the server
+    /// answers.
+    fn manda_mensagem(
+        &mut self,
+        texto: String,
+        imagem: Option<sala::ImagemAnexo>,
+        gif: Option<String>,
+        resposta_a: Option<sala::RespostaA>,
+        enquete: Option<sala::Enquete>,
+    ) {
+        let nonce = sala::novo_nonce();
+        self.enviando.push(Enviando {
+            nonce: nonce.clone(),
+            texto: match texto.trim() {
+                "" if gif.is_some() => "GIF".into(),
+                "" if imagem.is_some() => "Imagem".into(),
+                "" => "Enquete".into(),
+                t => t.into(),
+            },
+            desde: std::time::Instant::now(),
+        });
+        self.manda(Comando::Chat {
+            nonce,
+            texto,
+            imagem,
+            gif,
+            resposta_a,
+            para: None,
+            enquete,
+        });
+    }
+
+    /// Pictures and Wordle cards of messages that have just been loaded.
+    pub(crate) fn prepara_mensagens(&mut self) -> Task<Msg> {
+        // Um resumo por rodada que aparece no histórico.
+        let mut dias: Vec<String> = self
+            .mensagens
+            .iter()
+            .filter(|m| m.extra.app.as_deref() == Some("wordle"))
+            .filter_map(|m| m.extra.wordle_dia.clone())
+            .filter(|d| !self.wordle_grupo.contains_key(d))
+            .collect();
+        dias.sort();
+        dias.dedup();
+        let imagens = self.indexa_imagens();
+        Task::batch(
+            std::iter::once(imagens)
+                .chain(dias.into_iter().map(|d| {
+                    Task::done(Msg::Wordle(ui::wordle::WordleMsg::CarregaGrupo(Some(d))))
+                })),
+        )
+    }
+
     pub(crate) fn indexa_imagens(&mut self) -> Task<Msg> {
         let mut tarefas = Vec::new();
-        for m in &self.mensagens {
+        for m in self.mensagens.iter().chain(self.historico.fora_do_chat()) {
             if let Some(b) = &m.imagem
                 && !self.imagens.contains_key(&m.id)
             {
@@ -55,6 +95,11 @@ impl SalaAberta {
                 tarefas.push(baixa_gif(m.id.clone(), url.clone()));
             }
         }
+        tarefas.extend(ui::previa_link::pede(
+            self.mensagens.iter().chain(self.historico.fora_do_chat()),
+            &self.entrada.servidor,
+            &self.entrada.token,
+        ));
         Task::batch(tarefas)
     }
 
@@ -67,36 +112,49 @@ impl SalaAberta {
                 | Msg::AlternarRoletas
                 | Msg::AlternarQuadro
                 | Msg::Wordle(ui::wordle::WordleMsg::Inicia)
+                | Msg::Xadrez(ui::xadrez::XadrezMsg::Nova)
         ) {
             self.painel = None;
         }
         match msg {
-            // Colar sem texto na área de transferência (um print, por exemplo)
-            // não muda o campo: aí tenta colar como imagem.
-            Msg::ColaRascunho(v) => {
-                if v == self.rascunho {
-                    if let Some(res) = ui::chat::tenta_imagem_clipboard() {
-                        match res {
-                            Ok(pendente) => self.imagem_pendente = Some(pendente),
-                            Err(e) => self.aviso = Some(e),
-                        }
-                    }
-                    return Task::none();
+            Msg::CampoAcao(acao) => {
+                let edita = acao.is_edit();
+                self.campo.perform(acao);
+                if edita {
+                    return self.update(Msg::Rascunho(self.campo.text()));
                 }
-                return self.update(Msg::Rascunho(v));
+                self.limpa_selecoes(None);
             }
+            Msg::PedeColar => return iced::clipboard::read().map(Msg::Colado),
+            Msg::Colado(Some(t)) if !t.is_empty() && !ui::anexos::parece_arquivo(&t) => {
+                return self.escreve(&t.replace("\r\n", "\n"));
+            }
+            Msg::Colado(texto) => {
+                return em_segundo_plano(move || ui::anexos::cola(texto), |m| m);
+            }
+            Msg::TextoColado(t) => return self.escreve(&t),
+            Msg::EditaUltima => {
+                let minha = self.mensagens.iter().rev().find(|m| {
+                    m.sistema.is_none()
+                        && !m.texto.is_empty()
+                        && ui::chat::eh_minha_mensagem(
+                            m,
+                            &self.entrada.nome,
+                            self.meu_uid.as_deref(),
+                        )
+                });
+                if let Some(id) = minha.map(|m| m.id.clone()) {
+                    return self.update(Msg::IniciaEdicaoChat(id));
+                }
+            }
+            Msg::SelecionaSugestao(i) => self.sugestao = i,
             Msg::Rascunho(v) => {
+                self.sugestao = 0;
+                self.sugestoes_fechadas = false;
                 // Mexeu no campo de mensagem: o Ctrl+C volta a ser dele.
                 self.limpa_selecoes(None);
-                let wordle_ativo = self.wordle.as_ref().is_some_and(|w| {
-                    w.modo != ui::wordle::ModoWordle::Minimizado
-                        && w.estado.as_ref().and_then(|e| e.fim.as_ref()).is_none()
-                });
-                if wordle_ativo {
-                    return Task::none();
-                }
                 if !self.capturando_ptt {
-                    self.rascunho = v;
+                    self.rascunho = ui::seletor::troca_nome(&v).unwrap_or(v);
                     let agora = std::time::Instant::now();
                     self.ultimo_input_chat = Some(agora);
                     if !self.rascunho.trim().is_empty() {
@@ -108,9 +166,6 @@ impl SalaAberta {
                         self.digitando_anunciado = false;
                         self.manda(Comando::Digitando(false));
                     }
-                    if self.rascunho == "/" {
-                        return iced::widget::operation::focus("chat-rascunho-input");
-                    }
                 }
             }
             Msg::AplicaComandoChat(cmd) => {
@@ -118,11 +173,11 @@ impl SalaAberta {
                 return iced::widget::operation::focus("chat-rascunho-input");
             }
             Msg::EnviaChat => {
-                let wordle_ativo = self.wordle.as_ref().is_some_and(|w| {
-                    w.modo != ui::wordle::ModoWordle::Minimizado
-                        && w.estado.as_ref().and_then(|e| e.fim.as_ref()).is_none()
-                });
-                if wordle_ativo {
+                if ui::chat::letras_que_restam(&self.rascunho) < 0 {
+                    self.aviso = Some(format!(
+                        "A mensagem passa de {} letras. Encurte ou mande em partes.",
+                        ui::chat::MAX_LETRAS
+                    ));
                     return Task::none();
                 }
                 self.nao_lidas = 0;
@@ -149,6 +204,7 @@ impl SalaAberta {
                     let texto = t.trim().to_string();
                     if !texto.is_empty() {
                         self.manda(Comando::Chat {
+                            nonce: String::new(),
                             texto,
                             imagem: None,
                             gif: None,
@@ -167,14 +223,20 @@ impl SalaAberta {
                         self.manda(Comando::EditaChat { id: ed.id, texto });
                     }
                 } else {
-                    let anexo = self.imagem_pendente.take();
+                    let anexos = std::mem::take(&mut self.imagens_pendentes);
                     let resposta_a = self.resposta_pendente.take();
                     let mut enquete = None;
-                    if anexo.is_none() && t.trim().starts_with('/') {
+                    if anexos.is_empty() && t.trim().starts_with('/') {
                         match ui::chat::processa_comando_chat(&t) {
                             Some(ui::chat::ComandoChatResultado::Erro(err)) => {
                                 self.aviso = Some(err);
+                                // What was typed stays there to be fixed.
+                                self.rascunho = t;
+                                self.resposta_pendente = resposta_a;
                                 return Task::none();
+                            }
+                            Some(ui::chat::ComandoChatResultado::AbreXadrez) => {
+                                return self.xadrez_update(ui::xadrez::XadrezMsg::Nova);
                             }
                             Some(ui::chat::ComandoChatResultado::AbreWordle) => {
                                 if !self.entrada.sala.starts_with("grp_") {
@@ -211,19 +273,17 @@ impl SalaAberta {
                             None => {}
                         }
                     }
-                    if !t.trim().is_empty() || anexo.is_some() || enquete.is_some() {
-                        let imagem = anexo.map(|img| sala::ImagemAnexo {
-                            mime: img.mime,
-                            data: img.base64,
-                        });
-                        self.manda(Comando::Chat {
-                            texto: t,
-                            imagem,
-                            gif: None,
-                            resposta_a,
-                            para: None,
-                            enquete,
-                        });
+                    let mut imagens = anexos.into_iter().map(|img| sala::ImagemAnexo {
+                        mime: img.mime,
+                        data: img.base64,
+                    });
+                    let primeira = imagens.next();
+                    if !t.trim().is_empty() || primeira.is_some() || enquete.is_some() {
+                        self.manda_mensagem(t, primeira, None, resposta_a, enquete);
+                    }
+                    // A message takes one picture: the others follow it.
+                    for img in imagens {
+                        self.manda_mensagem(String::new(), Some(img), None, None, None);
                     }
                 }
             }
@@ -235,6 +295,7 @@ impl SalaAberta {
                         texto_original: m.texto.clone(),
                     });
                     self.rascunho = m.texto.clone();
+                    return iced::widget::operation::focus("chat-rascunho-input");
                 }
             }
             Msg::CancelaEdicaoChat => {
@@ -244,6 +305,7 @@ impl SalaAberta {
             Msg::IniciaRespostaChat { id, autor, texto } => {
                 self.editando = None;
                 self.resposta_pendente = Some(sala::RespostaA { id, autor, texto });
+                return iced::widget::operation::focus("chat-rascunho-input");
             }
             Msg::CancelaRespostaChat => {
                 self.resposta_pendente = None;
@@ -260,10 +322,10 @@ impl SalaAberta {
                 self.manda(Comando::ReagirChat { id, emoji });
             }
             Msg::FixaChat(id) => {
-                self.manda(Comando::FixarChat(Some(id)));
+                self.manda(Comando::FixarChat(id, true));
             }
-            Msg::DesafixaChat => {
-                self.manda(Comando::FixarChat(None));
+            Msg::DesafixaChat(id) => {
+                self.manda(Comando::FixarChat(id, false));
             }
             Msg::TickDigitando => {
                 let agora = std::time::Instant::now();
@@ -302,12 +364,6 @@ impl SalaAberta {
             Msg::SalvaVolumeSoundboard => {
                 ui::soundboard::salva_volume(self.soundboard.volume);
             }
-            Msg::AlternaMuteSoundboardGlobal => {
-                self.soundboard.mudo_global = !self.soundboard.mudo_global;
-            }
-            Msg::AlternaMuteSoundboardPessoa(nome) => {
-                self.soundboard.alterna_silenciado(&nome);
-            }
             Msg::TocarSom(id) => {
                 let agora = std::time::Instant::now();
                 if let Some(ult) = self.ultimo_som_tocado
@@ -319,6 +375,14 @@ impl SalaAberta {
                 let vol = self.soundboard.volume;
                 self.manda(Comando::EnviarSom(id.clone(), vol));
                 som::toca_som(&id, vol);
+            }
+            Msg::CompletaEmoji(emoji) => {
+                if let Some(idx) = self.rascunho.rfind(':') {
+                    self.rascunho.truncate(idx);
+                    self.rascunho.push_str(emoji);
+                    self.rascunho.push(' ');
+                }
+                return iced::widget::operation::focus("chat-rascunho-input");
             }
             Msg::CompletaMencao(nome) => {
                 if let Some(idx) = self.rascunho.rfind('@') {
@@ -355,70 +419,66 @@ impl SalaAberta {
             Msg::EscolheArquivoImagem => {
                 return Task::perform(
                     async {
-                        let handle = rfd::AsyncFileDialog::new().pick_file().await?;
-                        Some((handle.file_name(), handle.path().to_path_buf()))
+                        let escolhidos = rfd::AsyncFileDialog::new().pick_files().await;
+                        let escolhidos = escolhidos.unwrap_or_default();
+                        escolhidos.iter().map(|h| h.path().to_path_buf()).collect()
                     },
-                    Msg::ArquivoEscolhido,
+                    Msg::ArquivosEscolhidos,
                 );
             }
-            Msg::ArquivoEscolhido(Some((nome, caminho))) => {
-                let tam = std::fs::metadata(&caminho).map(|m| m.len()).unwrap_or(0);
-                let ext = caminho
-                    .extension()
-                    .map(|e| e.to_string_lossy().to_ascii_lowercase())
-                    .unwrap_or_default();
-                let eh_imagem = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp");
-                if tam == 0 {
-                    self.aviso = Some("Não consegui ler esse arquivo.".into());
-                } else if eh_imagem && tam <= ui::chat::MAX_CHAT_IMAGE_BYTES as u64 {
-                    // Imagem pequena aparece inline no chat, como sempre.
-                    return Task::perform(
-                        async move {
-                            let bytes = tokio::fs::read(&caminho).await.ok()?;
-                            Some((nome, bytes))
-                        },
-                        Msg::ArquivoImagemEscolhido,
-                    );
-                } else if tam > 200 * 1024 * 1024 {
-                    self.aviso = Some("O arquivo passa de 200 MB.".into());
-                } else {
-                    self.aviso = Some(format!("Enviando {nome}…"));
-                    let (srv, token, conversa) = (
-                        self.entrada.servidor.clone(),
-                        self.entrada.token.clone(),
-                        self.entrada.sala.clone(),
-                    );
-                    return em_segundo_plano(
-                        move || {
-                            api::envia_arquivo(&srv, &token, &conversa, &caminho)
-                                .map_err(|e| format!("{e:#}"))
-                        },
-                        Msg::ArquivoEnviado,
-                    );
+            Msg::ArquivosEscolhidos(caminhos) => {
+                let mut imagens = Vec::new();
+                let mut envios = Vec::new();
+                for caminho in caminhos {
+                    let nome = ui::anexos::nome_de(&caminho);
+                    let Ok(m) = std::fs::metadata(&caminho) else {
+                        self.aviso = Some(format!("Não consegui ler {nome}."));
+                        continue;
+                    };
+                    if m.is_dir() {
+                        self.aviso = Some("Pasta não dá para enviar: compacte antes.".into());
+                    } else if m.len() == 0 {
+                        self.aviso = Some(format!("{nome} está vazio."));
+                    } else if ui::anexos::vai_como_imagem(&caminho, m.len()) {
+                        imagens.push(caminho);
+                    } else if m.len() > 200 * 1024 * 1024 {
+                        self.aviso = Some(format!("{nome} passa de 200 MB."));
+                    } else {
+                        // While an old message is being edited the field is not a caption.
+                        let texto = match self.editando {
+                            None => std::mem::take(&mut self.rascunho),
+                            Some(_) => String::new(),
+                        };
+                        envios.push(ui::envio::comeca(
+                            self.entrada.servidor.clone(),
+                            self.entrada.token.clone(),
+                            self.entrada.sala.clone(),
+                            nome,
+                            caminho,
+                            texto,
+                        ));
+                    }
                 }
+                if !imagens.is_empty() {
+                    envios.push(em_segundo_plano(
+                        move || ui::anexos::le_imagens(imagens),
+                        Msg::ImagensProntas,
+                    ));
+                }
+                return Task::batch(envios);
             }
-            Msg::ArquivoEscolhido(None) => {}
-            Msg::ArquivoEnviado(Ok(a)) => {
-                self.aviso = None;
-                let texto = std::mem::take(&mut self.rascunho);
-                self.manda(Comando::ChatArquivo {
-                    texto,
-                    arquivo_id: a.id,
-                });
-            }
-            Msg::ArquivoEnviado(Err(e)) => self.aviso = Some(format!("Falha no envio: {e}")),
             Msg::BaixaArquivo { id, nome } => {
                 let pasta = directories::UserDirs::new()
                     .and_then(|d| d.download_dir().map(|p| p.to_path_buf()))
                     .unwrap_or_else(std::env::temp_dir);
                 let destino = ui::chat::caminho_livre(&pasta, &nome);
-                self.aviso = Some(format!("Baixando {nome}…"));
                 let (srv, token, conversa) = (
                     self.entrada.servidor.clone(),
                     self.entrada.token.clone(),
                     self.entrada.sala.clone(),
                 );
-                return em_segundo_plano(
+                let avisa = Task::done(Msg::Toast(format!("Baixando {nome}…")));
+                let baixa = em_segundo_plano(
                     move || {
                         api::baixa_arquivo(&srv, &token, &conversa, &id, &destino)
                             .map(|_| destino)
@@ -426,23 +486,53 @@ impl SalaAberta {
                     },
                     Msg::ArquivoBaixado,
                 );
+                return Task::batch([avisa, baixa]);
             }
             Msg::ArquivoBaixado(Ok(p)) => {
-                self.aviso = Some(format!("Salvo em {}", p.display()));
+                return Task::done(Msg::Toast(format!("Salvo em {}", p.display())));
             }
-            Msg::ArquivoBaixado(Err(e)) => self.aviso = Some(format!("Falha no download: {e}")),
-            Msg::ArquivoImagemEscolhido(Some((nome, bytes))) => {
-                match ui::chat::valida_e_prepara_imagem(nome, bytes) {
-                    Ok(pendente) => self.imagem_pendente = Some(pendente),
-                    Err(e) => self.aviso = Some(e),
+            Msg::ArquivoBaixado(Err(e)) => {
+                return Task::done(Msg::Toast(format!("Falha no download: {e}")));
+            }
+            Msg::ImagensProntas(imagens) => {
+                let antes = self.imagens_pendentes.len();
+                for img in imagens {
+                    match img {
+                        Ok(_) if self.imagens_pendentes.len() >= ui::anexos::MAX_IMAGENS => {
+                            self.aviso = Some(format!(
+                                "Dá para mandar até {} imagens de uma vez.",
+                                ui::anexos::MAX_IMAGENS
+                            ));
+                        }
+                        Ok(img) => self.imagens_pendentes.push(img),
+                        Err(e) => self.aviso = Some(e),
+                    }
+                }
+                if self.imagens_pendentes.len() > antes {
+                    ui::anexos::anuncia(&self.imagens_pendentes[antes..]);
+                    return iced::widget::operation::focus("chat-rascunho-input");
                 }
             }
-            Msg::ArquivoImagemEscolhido(None) => {}
-            Msg::CancelaImagemPendente => {
-                self.imagem_pendente = None;
+            Msg::CancelaImagemPendente(i) => {
+                if i < self.imagens_pendentes.len() {
+                    self.imagens_pendentes.remove(i);
+                }
             }
-            Msg::AlternaPainelDireito => self.painel_direito_aberto = !self.painel_direito_aberto,
-            Msg::AlternaFixadas => self.fixadas_ativas = !self.fixadas_ativas,
+            Msg::AlternaPainelDireito(por_cima) => {
+                let aberto = if por_cima {
+                    &mut self.painel_direito_por_cima
+                } else {
+                    &mut self.painel_direito_aberto
+                };
+                *aberto = !*aberto;
+                crate::anim::dispara("painel-direito", ui::painel::DURACAO);
+            }
+            Msg::AlternaPainel(p) => {
+                self.alterna_painel(p);
+                if self.painel == Some(PainelFlutuante::Fixadas) {
+                    return self.pede_fixadas();
+                }
+            }
             Msg::AlternaMenuAtividades => {
                 self.painel_ancora = self.cursor_pos;
                 self.alterna_painel(PainelFlutuante::Atividades)
@@ -451,11 +541,12 @@ impl SalaAberta {
                 self.painel_ancora = self.cursor_pos;
                 self.alterna_painel(PainelFlutuante::MaisPalco)
             }
+            Msg::AlternaMenuTela => self.alterna_painel(PainelFlutuante::Tela),
             Msg::AlternaMenuMais => self.alterna_painel(PainelFlutuante::Mais),
             Msg::AlternaMenuEmoji => self.alterna_painel(PainelFlutuante::Emoji),
             Msg::InsereEmoji(e) => {
-                self.rascunho.push_str(&e);
                 self.painel = None;
+                return self.escreve(&e);
             }
             Msg::SaiDaChamada => self.manda(Comando::SairDaChamada),
             Msg::AlternaMudo => {
@@ -469,6 +560,7 @@ impl SalaAberta {
                 return em_segundo_plano(lista_apps_tocando, Msg::AppsTocando);
             }
             Msg::ConfiguraTransmissao => {
+                self.painel = None;
                 // The saved choice is the one the running stream was started with.
                 self.config_tela = Some(ui::tela::ConfigCompartilharTela {
                     ajustando: true,
@@ -504,26 +596,17 @@ impl SalaAberta {
                     && let Some(item) = cfg.apps.get_mut(i)
                 {
                     item.1 = v;
+                    // Choosing one with the whole PC on: only that one.
+                    cfg.todo_pc = false;
                 }
             }
             Msg::ConfirmaTela => {
                 if let Some(cfg) = self.config_tela.take() {
                     cfg.salva();
-                    let apps = if cfg.todo_pc {
-                        vec!["*".to_string()]
-                    } else {
-                        cfg.apps
-                            .into_iter()
-                            .filter(|(_, marcado)| *marcado)
-                            .map(|(a, _)| {
-                                if a.binario.is_empty() {
-                                    a.nome
-                                } else {
-                                    a.binario
-                                }
-                            })
-                            .collect()
-                    };
+                    if cfg.outra_fonte {
+                        crate::portal_tela::mostra_seletor();
+                    }
+                    let apps = cfg.sons_escolhidos();
                     self.manda(if cfg.ajustando {
                         Comando::AjustaTela {
                             apps,
@@ -539,7 +622,21 @@ impl SalaAberta {
                     });
                 }
             }
-            Msg::EsqueceTelaLembrada => crate::portal_tela::esquece_escolha(),
+            Msg::EscolheOutraFonte(outra) => {
+                if let Some(cfg) = &mut self.config_tela {
+                    cfg.outra_fonte = outra;
+                }
+            }
+            Msg::MudaTransmissao(perfil) => {
+                let mut cfg = ui::tela::ConfigCompartilharTela::guardada();
+                cfg.perfil = perfil;
+                cfg.salva();
+                self.manda(Comando::AjustaTela {
+                    apps: cfg.sons_guardados(),
+                    perfil,
+                    auto_bitrate: cfg.auto_bitrate,
+                });
+            }
             Msg::AlternaSomTela => {
                 if let Some(cfg) = &mut self.config_tela {
                     cfg.som_aberto = !cfg.som_aberto;
@@ -551,18 +648,31 @@ impl SalaAberta {
                     cfg.salva();
                 }
             }
+            Msg::AlternaSemDiscord(v) => {
+                if let Some(cfg) = &mut self.config_tela {
+                    cfg.sem_discord = v;
+                    cfg.salva();
+                }
+            }
             Msg::CancelaTela => self.config_tela = None,
-            Msg::ParaTela => self.manda(Comando::PararTela),
+            Msg::ParaTela => {
+                self.painel = None;
+                self.manda(Comando::PararTela);
+            }
             Msg::LimpaSelecoes => self.limpa_selecoes(None),
             Msg::PalcoMedido(h) => self.altura_palco_medida = h,
+            Msg::AbreSpoiler(chave, ini) => {
+                if let Some(sel) = self.selecionaveis.get_mut(&chave) {
+                    sel.revelados.insert(ini);
+                }
+            }
             Msg::SelecaoTexto(chave, acao) => {
                 use iced::widget::text_editor::{Action, Edit};
                 match acao {
                     // Digitar com o texto da mensagem em foco vai para o campo
                     // de mensagem, como no Discord.
                     Action::Edit(Edit::Insert(ch)) => {
-                        self.rascunho.push(ch);
-                        return iced::widget::operation::focus("chat-rascunho-input");
+                        return self.escreve(&ch.to_string());
                     }
                     Action::Edit(_) | Action::Scroll { .. } => {}
                     outra => {
@@ -614,8 +724,9 @@ impl SalaAberta {
             Msg::AssisteTransmissao(dono, de_tela) => {
                 if self.assistindo.insert((dono.clone(), de_tela)) && de_tela && dono != self.meu_id
                 {
-                    self.manda(Comando::Assistindo(dono, true));
+                    self.manda(Comando::Assistindo(dono.clone(), true));
                 }
+                self.video_fixado = Some((dono, de_tela));
             }
             Msg::PausaTransmissao(dono, de_tela) => {
                 if self.assistindo.remove(&(dono.clone(), de_tela))
@@ -623,6 +734,7 @@ impl SalaAberta {
                     && dono != self.meu_id
                 {
                     self.manda(Comando::Assistindo(dono.clone(), false));
+                    self.video_fixado.take_if(|f| *f == (dono.clone(), de_tela));
                 }
                 if self.video_em_tela_cheia.as_ref() == Some(&(dono, de_tela)) {
                     return self.sai_da_tela_cheia();
@@ -635,7 +747,14 @@ impl SalaAberta {
                 if tc.is_none() {
                     return self.sai_da_tela_cheia();
                 }
+                self.video_solto = None;
                 self.video_em_tela_cheia = tc;
+            }
+            Msg::SoltaVideo(v) => {
+                self.video_solto = v;
+                if self.video_solto.is_some() {
+                    return self.sai_da_tela_cheia();
+                }
             }
             Msg::TelaCheiaExclusiva(dono, de_tela) => {
                 if de_tela && dono == self.meu_id {
@@ -644,14 +763,13 @@ impl SalaAberta {
                 self.ultimo_movimento = std::time::Instant::now();
                 self.video_em_tela_cheia = Some((dono, de_tela));
                 self.tela_cheia_exclusiva = true;
-                return modo_da_janela(iced::window::Mode::Fullscreen);
+                self.video_solto = None;
+                return Task::done(Msg::ModoDaJanela(iced::window::Mode::Fullscreen));
             }
             Msg::PedeCamera => {
                 let cameras = captura_camera::lista_cameras();
-                if cameras.is_empty() {
-                    self.aviso = Some("Nenhuma câmera encontrada no sistema.".into());
-                } else {
-                    let indice = cameras[0].indice;
+                let escolhida = dispositivos::carrega_config().camera;
+                if let Some(indice) = dispositivos::camera_preferida(&cameras, escolhida.as_ref()) {
                     self.manda(Comando::PreviaCamera(Some(indice)));
                     self.previa_camera = Some(PreviaCamera {
                         cameras,
@@ -659,6 +777,8 @@ impl SalaAberta {
                         imagem: None,
                         desenhado: Default::default(),
                     });
+                } else {
+                    self.aviso = Some("Nenhuma câmera encontrada no sistema.".into());
                 }
             }
             Msg::TrocaCameraPrevia(indice) => {
@@ -670,6 +790,7 @@ impl SalaAberta {
             }
             Msg::ConfirmaCamera => {
                 if let Some(prev) = self.previa_camera.take() {
+                    dispositivos::lembra_camera(&prev.cameras, prev.indice_selecionado);
                     self.manda(Comando::IniciarCamera {
                         indice: prev.indice_selecionado,
                     });
@@ -719,15 +840,6 @@ impl SalaAberta {
                 Err(_) => self.portal_global_ativo = false,
             },
             Msg::EventoIced(ev) => match ev {
-                iced::Event::Window(iced::window::Event::FileDropped(path)) => {
-                    return Task::perform(
-                        async move {
-                            let nome = path.file_name()?.to_string_lossy().to_string();
-                            Some((nome, path))
-                        },
-                        Msg::ArquivoEscolhido,
-                    );
-                }
                 iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
                     self.cursor_pos = position;
                     self.ultimo_movimento = std::time::Instant::now();
@@ -752,6 +864,7 @@ impl SalaAberta {
                     modifiers,
                     repeat,
                     physical_key,
+                    text: texto,
                     ..
                 }) => {
                     if (modifiers.command() || modifiers.control())
@@ -765,22 +878,11 @@ impl SalaAberta {
                     {
                         // Foca o campo de busca do cabeçalho.
                         return iced::widget::operation::focus("busca-chat");
-                    } else if modifiers.shift()
-                        && matches!(
-                            key,
-                            iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter)
-                        )
-                    {
-                        self.rascunho.push('\n');
-                        self.manda(Comando::Digitando(true));
                     } else if modifiers.command()
                         && matches!(&key, iced::keyboard::Key::Character(c) if c.eq_ignore_ascii_case("v"))
                     {
-                        if let Some(res) = ui::chat::tenta_imagem_clipboard() {
-                            match res {
-                                Ok(pendente) => self.imagem_pendente = Some(pendente),
-                                Err(e) => self.aviso = Some(e),
-                            }
+                        if self.campo_a_vista() {
+                            return self.update(Msg::PedeColar);
                         }
                     } else if let Some(w) = &self.wordle
                         && w.modo != ui::wordle::ModoWordle::Minimizado
@@ -790,7 +892,7 @@ impl SalaAberta {
                             key,
                             iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)
                         )
-                        && !self.busca_chat_aberta
+                        && self.painel != Some(PainelFlutuante::Busca)
                         && !self.capturando_ptt
                         && !self.quadro.aberto
                         && !self.roletas.aberto
@@ -885,11 +987,10 @@ impl SalaAberta {
                         key,
                         iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)
                     ) {
-                        if self.busca_chat_aberta {
-                            self.busca_chat_aberta = false;
-                            self.busca_chat.clear();
-                        } else if self.painel.is_some() {
+                        if self.painel.is_some() {
                             self.painel = None;
+                        } else if self.historico.achadas.take().is_some() {
+                            self.busca_chat.clear();
                         } else if !self.sussurro_alvos.is_empty() {
                             self.sussurro_alvos.clear();
                             self.erro_sussurro = None;
@@ -901,6 +1002,8 @@ impl SalaAberta {
                             self.roletas.aberto = false;
                         } else if self.criador_enquete.aberto {
                             self.criador_enquete.fechar();
+                        } else if self.xadrez_ajustes {
+                            self.xadrez_ajustes = false;
                         } else if self.editando.is_some() {
                             self.editando = None;
                             self.rascunho.clear();
@@ -908,11 +1011,25 @@ impl SalaAberta {
                             self.resposta_pendente = None;
                         } else if self.video_em_tela_cheia.is_some() {
                             return self.sai_da_tela_cheia();
+                        } else if let Some(m) = self.volta_na_praca() {
+                            return self.xadrez_update(m);
                         } else if let Some(w) = &mut self.wordle
                             && w.modo != ui::wordle::ModoWordle::Minimizado
                         {
                             w.modo = ui::wordle::ModoWordle::Minimizado;
+                        } else if self.xadrez.as_ref().is_some_and(|x| x.revisando()) {
+                            return self.xadrez_update(ui::xadrez::XadrezMsg::SaiDaRevisao);
+                        } else if self
+                            .xadrez
+                            .as_ref()
+                            .is_some_and(|x| x.modo != ui::wordle::ModoWordle::Minimizado)
+                        {
+                            return self.xadrez_update(ui::xadrez::XadrezMsg::Modo(
+                                ui::wordle::ModoWordle::Minimizado,
+                            ));
                         }
+                    } else if let Some(m) = self.tecla_do_xadrez(&key) {
+                        return self.xadrez_update(m);
                     } else if self.ptt.ativo
                         && self.na_chamada
                         && !repeat
@@ -921,6 +1038,10 @@ impl SalaAberta {
                     {
                         self.ptt_transmitindo = true;
                         self.manda(Comando::PttTransmitindo(true));
+                    } else if let Some(t) = texto
+                        && self.digita_sem_foco(&key, &physical_key, modifiers, &t)
+                    {
+                        return self.escreve(&t);
                     }
                 }
                 iced::Event::Keyboard(iced::keyboard::Event::KeyReleased {
@@ -936,119 +1057,22 @@ impl SalaAberta {
                 }
                 _ => {}
             },
-            Msg::AbreConfigAudio => {
-                let cfg = dispositivos::carrega_config();
-                self.painel_audio = Some(PainelAudio {
-                    entradas: Vec::new(),
-                    saidas: Vec::new(),
-                    entrada_selecionada: cfg.entrada_guid,
-                    saida_selecionada: cfg.saida_guid,
-                    testando_mic: false,
-                    nivel_mic: 0.0,
-                    supressao_ruido: cfg.supressao_ruido,
-                });
-                self.manda(Comando::AtualizaDispositivosAudio);
-            }
-            Msg::FechaConfigAudio => {
-                if let Some(pa) = &self.painel_audio
-                    && pa.testando_mic
-                {
-                    self.manda(Comando::ParaTesteMic);
-                }
-                self.painel_audio = None;
-            }
-            Msg::SelecionaEntradaAudio(guid) => {
-                if let Some(pa) = &mut self.painel_audio {
-                    pa.entrada_selecionada = Some(guid.clone());
-                }
-                self.manda(Comando::SelecionaDispositivoGravacao(guid));
-            }
-            Msg::SelecionaSaidaAudio(guid) => {
-                if let Some(pa) = &mut self.painel_audio {
-                    pa.saida_selecionada = Some(guid.clone());
-                }
-                self.manda(Comando::SelecionaDispositivoReproducao(guid));
-            }
-            Msg::AlternaTesteMic => {
-                if let Some(pa) = &mut self.painel_audio {
-                    pa.testando_mic = !pa.testando_mic;
-                    if pa.testando_mic {
-                        self.manda(Comando::IniciaTesteMic);
-                    } else {
-                        pa.nivel_mic = 0.0;
-                        self.manda(Comando::ParaTesteMic);
-                    }
-                }
-            }
             Msg::FechaAviso => self.aviso = None,
             Msg::DispensaAvisoEco => self.aviso_eco = false,
             Msg::AlternaPainelGif => {
                 self.alterna_painel(PainelFlutuante::Gif);
                 if self.painel == Some(PainelFlutuante::Gif) {
-                    return self.carrega_gifs_se_preciso();
+                    return self.prepara_gifs();
                 }
             }
-            Msg::TrocaAbaSeletor(aba) => match aba {
-                ui::seletor::AbaSeletor::Gif => {
-                    self.painel = Some(PainelFlutuante::Gif);
-                    return self.carrega_gifs_se_preciso();
-                }
-                ui::seletor::AbaSeletor::Emoji => self.painel = Some(PainelFlutuante::Emoji),
-            },
-            Msg::BuscaEmojiInput(t) => self.busca_emoji = t,
-            Msg::BuscaGifInput(v) => {
-                self.busca_gif = v;
-            }
-            Msg::SubmeteBuscaGif => {
-                self.buscando_gif = true;
-                self.erro_gif = None;
-                let (srv, token, busca) = (
-                    self.entrada.servidor.clone(),
-                    self.entrada.token.clone(),
-                    self.busca_gif.clone(),
-                );
-                return em_segundo_plano(
-                    move || api::busca_gifs(&srv, &token, &busca).map_err(|e| format!("{e:#}")),
-                    Msg::GifsCarregados,
-                );
-            }
-            Msg::GifsCarregados(res) => {
-                self.buscando_gif = false;
-                match res {
-                    Ok(lista) => {
-                        let mut tarefas = Vec::new();
-                        for item in lista.iter().take(16) {
-                            if !self.previas_gif.contains_key(&item.url) {
-                                tarefas
-                                    .push(baixa_previa_gif(item.url.clone(), item.previa.clone()));
-                            }
-                        }
-                        self.resultados_gif = lista;
-                        return Task::batch(tarefas);
-                    }
-                    Err(e) => {
-                        self.erro_gif = Some(e);
-                    }
-                }
-            }
-            Msg::PreviaGifBaixada { url, bytes } => {
-                self.previas_gif
-                    .insert(url, image::Handle::from_bytes(bytes));
-            }
+            Msg::Seletor(m) => return self.aplica_seletor(m),
             Msg::GifBaixado { id, bytes } => {
                 crate::gifanim::prepara(&crate::gifanim::chave_mensagem(&id), bytes.clone());
                 self.imagens.insert(id, image::Handle::from_bytes(bytes));
             }
             Msg::EnviaGif(url) => {
                 let resposta_a = self.resposta_pendente.take();
-                self.manda(Comando::Chat {
-                    texto: String::new(),
-                    imagem: None,
-                    gif: Some(url),
-                    resposta_a,
-                    para: None,
-                    enquete: None,
-                });
+                self.manda_mensagem(String::new(), None, Some(url), resposta_a, None);
                 if self.painel == Some(PainelFlutuante::Gif) {
                     self.painel = None;
                 }
@@ -1079,23 +1103,23 @@ impl SalaAberta {
                 self.sussurro_alvos.clear();
                 self.erro_sussurro = None;
             }
+            Msg::Historico(m) => return self.aplica_historico(m),
             Msg::BuscaChatInput(v) => {
-                // O campo do cabeçalho abre a barra de resultados ao digitar.
-                self.busca_chat_aberta = !v.is_empty();
+                if v.is_empty() {
+                    self.historico.achadas = None;
+                } else {
+                    self.painel = Some(PainelFlutuante::Busca);
+                }
                 self.busca_chat = v;
             }
-            Msg::FechaBuscaChat => {
-                self.busca_chat_aberta = false;
-                self.busca_chat.clear();
-            }
             Msg::LimpaNaoLidas => {
-                self.nao_lidas = 0;
-                self.primeira_nao_lida_id = None;
+                return self.aplica_historico(ui::historico::HistoricoMsg::Presente);
             }
             Msg::AlternarQuadro => {
                 self.quadro.aberto = !self.quadro.aberto;
             }
             Msg::Wordle(m) => return self.wordle_update(m),
+            Msg::Xadrez(m) => return self.xadrez_update(m),
             Msg::WordleDevTrocou(res) => match res {
                 Ok(()) => {
                     if let Some(w) = &mut self.wordle {
@@ -1229,6 +1253,18 @@ impl SalaAberta {
                 }
             }
             Msg::Enquete(emsg) => match emsg {
+                ui::enquete::EnqueteMsg::Duracao(d) => {
+                    self.criador_enquete.duracao = d;
+                }
+                ui::enquete::EnqueteMsg::Escolhe(id, opcao) => {
+                    self.votando.entry(id).or_default().escolha = Some(opcao);
+                }
+                ui::enquete::EnqueteMsg::Resultados(id) => {
+                    let v = self.votando.entry(id.clone()).or_default();
+                    v.resultados = !v.resultados;
+                    v.antes.clear();
+                    ui::enquete::anima(&id);
+                }
                 ui::enquete::EnqueteMsg::Pergunta(p) => {
                     self.criador_enquete.pergunta = p;
                 }
@@ -1245,14 +1281,9 @@ impl SalaAberta {
                 }
                 ui::enquete::EnqueteMsg::Criar => match self.criador_enquete.validar() {
                     Ok((pergunta, opcoes)) => {
-                        self.manda(Comando::Chat {
-                            texto: format!("/enquete {pergunta}"),
-                            imagem: None,
-                            gif: None,
-                            resposta_a: None,
-                            para: None,
-                            enquete: Some(sala::Enquete { pergunta, opcoes }),
-                        });
+                        let enquete =
+                            sala::Enquete::nova(pergunta, opcoes, self.criador_enquete.duracao.0);
+                        self.manda_mensagem(String::new(), None, None, None, Some(enquete));
                         self.criador_enquete.fechar();
                     }
                     Err(err) => {
@@ -1282,44 +1313,96 @@ impl SalaAberta {
         }
     }
 
+    /// The field shows `rascunho`, which many places write to directly.
+    pub(crate) fn sincroniza_campo(&mut self) {
+        use iced::widget::text_editor::{Action, Content, Motion};
+        if self.campo.text() != self.rascunho {
+            self.campo = Content::with_text(&self.rascunho);
+            self.campo.perform(Action::Move(Motion::DocumentEnd));
+        }
+    }
+
+    /// Nothing on the screen took this key: does it start a message? As in
+    /// Discord, no click on the field is needed.
+    fn digita_sem_foco(
+        &self,
+        key: &iced::keyboard::Key,
+        fisica: &iced::keyboard::key::Physical,
+        modifiers: iced::keyboard::Modifiers,
+        texto: &str,
+    ) -> bool {
+        let fala = self.ptt.ativo
+            && self.na_chamada
+            && ptt::corresponde_completo(&self.ptt.tecla, key, Some(fisica));
+        !fala
+            && !texto.trim().is_empty()
+            && !texto.chars().any(char::is_control)
+            && !modifiers.control()
+            && !modifiers.alt()
+            && !modifiers.logo()
+            && self.campo_a_vista()
+    }
+
+    /// Nothing is open over the conversation, so what is typed or pasted with
+    /// no field in focus is for the message.
+    fn campo_a_vista(&self) -> bool {
+        use ui::wordle::ModoWordle::Minimizado;
+        self.painel.is_none()
+            && self.video_em_tela_cheia.is_none()
+            && self.praca.is_none()
+            && self.wordle.as_ref().is_none_or(|w| w.modo == Minimizado)
+            && self.xadrez.as_ref().is_none_or(|x| x.modo == Minimizado)
+            && !crate::anim::ha_janela()
+    }
+
+    /// Types `t` where the cursor is and leaves the field ready to go on.
+    fn escreve(&mut self, t: &str) -> Task<Msg> {
+        use iced::widget::text_editor::{Action, Edit};
+        self.sincroniza_campo();
+        self.campo
+            .perform(Action::Edit(Edit::Paste(std::sync::Arc::new(
+                t.to_string(),
+            ))));
+        self.update(Msg::Rascunho(self.campo.text()))
+            .chain(iced::widget::operation::focus("chat-rascunho-input"))
+    }
+
     /// Garante um texto selecionável para cada trecho de texto das mensagens
     /// (e joga fora os de mensagens que sumiram ou mudaram).
     pub(crate) fn sincroniza_selecionaveis(&mut self) {
-        let mut vistos = std::collections::HashSet::new();
         for m in &self.mensagens {
-            if m.sistema.is_some() || m.texto.is_empty() {
+            if m.sistema.is_some() || self.blocos.get(&m.id).is_some_and(|(t, _)| *t == m.texto) {
                 continue;
             }
-            for (idx, trecho) in ui::chat::separa_blocos_codigo(&m.texto)
-                .into_iter()
-                .enumerate()
-            {
-                let ui::chat::TrechoMensagem::Texto(t) = trecho else {
-                    continue;
-                };
-                let chave = format!("{}#{idx}", m.id);
-                if self.selecionaveis.get(&chave).is_none_or(|s| s.texto != t) {
-                    self.selecionaveis
-                        .insert(chave.clone(), ui::selecionavel::TextoSelecionavel::novo(t));
-                }
-                vistos.insert(chave);
+            let blocos = ui::marcacao::blocos(&m.texto);
+            for (idx, b) in blocos.iter().enumerate() {
+                self.selecionaveis.insert(
+                    format!("{}#{idx}", m.id),
+                    ui::selecionavel::TextoSelecionavel::novo(b),
+                );
             }
+            let tipos = blocos.into_iter().map(|b| b.tipo).collect();
+            self.blocos.insert(m.id.clone(), (m.texto.clone(), tipos));
         }
-        self.selecionaveis.retain(|k, _| vistos.contains(k));
+        let vivas: std::collections::HashSet<&str> =
+            self.mensagens.iter().map(|m| m.id.as_str()).collect();
+        self.blocos.retain(|id, _| vivas.contains(id.as_str()));
+        self.selecionaveis.retain(|k, _| {
+            k.rsplit_once('#').is_some_and(|(id, n)| {
+                let n = n.parse().unwrap_or(usize::MAX);
+                self.blocos.get(id).is_some_and(|(_, t)| n < t.len())
+            })
+        });
     }
 }
 
 /// Muda o modo da janela (tela cheia do sistema ou janela normal).
-fn modo_da_janela(modo: iced::window::Mode) -> Task<Msg> {
-    iced::window::latest().and_then(move |id| iced::window::set_mode(id, modo))
-}
-
 impl SalaAberta {
     /// Sai da tela cheia do vídeo e, se era a exclusiva, devolve a janela.
     pub(crate) fn sai_da_tela_cheia(&mut self) -> Task<Msg> {
         self.video_em_tela_cheia = None;
         if std::mem::take(&mut self.tela_cheia_exclusiva) {
-            modo_da_janela(iced::window::Mode::Windowed)
+            Task::done(Msg::ModoDaJanela(iced::window::Mode::Windowed))
         } else {
             Task::none()
         }

@@ -239,6 +239,7 @@ bool VideoTrackSource::InternalSource::on_captured_frame(
               .set_video_frame_buffer(buffer)
               .set_rotation(rotation)
               .set_timestamp_us(aligned_timestamp_us)
+              .set_id(id_)
               .build());
 
   return true;

@@ -3,7 +3,7 @@
 //! → `Cores`). Mesma regra da v1, que aprendeu do jeito difícil que hex solto
 //! numa regra faz aquele pedaço parar de trocar de tema em silêncio.
 //!
-//! Direção visual (AGENTS.md, seção 9): sóbrio, denso, hierarquia pelo texto.
+//! Direção visual: sóbrio, denso, hierarquia pelo texto.
 //! Um destaque por tela, só no que está ligado ou é a ação principal. Nada de
 //! gradiente, brilho ou sombra colorida. Borda fina e neutra, raio pequeno.
 
@@ -45,6 +45,18 @@ pub struct Cores {
     pub sucesso_forte: Color,
 }
 
+impl Cores {
+    /// The danger colour for text and icons: the button's red is too dark to
+    /// read on dark backgrounds.
+    pub fn perigo_texto(&self) -> Color {
+        if luminancia(self.fundo) < 0.2 {
+            mistura(self.perigo, Color::from_rgb(1.0, 0.72, 0.68), 0.45)
+        } else {
+            self.perigo
+        }
+    }
+}
+
 pub const fn rgb(hex: u32) -> Color {
     Color {
         r: ((hex >> 16) & 0xff) as f32 / 255.0,
@@ -80,25 +92,24 @@ pub fn sobre_contraste(c: Color) -> Color {
 
 // --- Paletas da v1 e predefinições ---
 
-/// Tema padrão: quase preto e neutro, como o tema escuro atual do Discord.
-/// Camadas próximas: coluna de conversas (mais funda), painel de membros,
-/// chat e campo de mensagem (mais clara), sem tom azulado.
+/// Default theme: the colors of Discord's dark theme, measured on screenshots
+/// (`refs/discord/22` to `27`), not guessed.
 pub const PADRAO: Cores = Cores {
     fundo: rgb(0x1a1a1e),
     lateral: rgb(0x121214),
-    elevado: rgb(0x222327),
-    borda: rgb(0x29292e),
-    texto: rgb(0xdbdee1),
-    texto_fraco: rgb(0x8e9199),
+    elevado: rgb(0x242429),
+    borda: rgb(0x28282d),
+    texto: rgb(0xefeff1),
+    texto_fraco: rgb(0x919197),
     destaque: rgb(0x5865f2),
     sobre_destaque: rgb(0xffffff),
-    perigo: rgb(0xda373c),
-    sucesso: rgb(0x23a55a),
-    palco: rgb(0x0c0c0e),
-    forte: rgb(0x2c2d32),
-    texto_medio: rgb(0xb5b8bf),
+    perigo: rgb(0xd22d39),
+    sucesso: rgb(0x45a366),
+    palco: rgb(0x000000),
+    forte: rgb(0x323237),
+    texto_medio: rgb(0xabacb2),
     alerta: rgb(0xf0b232),
-    sucesso_forte: rgb(0x2bb866),
+    sucesso_forte: rgb(0x5eb479),
 };
 
 /// Grafite: o padrão antigo, cinza-azulado com azul contido de destaque.
@@ -285,10 +296,10 @@ pub const CLARO: Cores = Cores {
     perigo: rgb(0xef4444),
     sucesso: rgb(0x10b981),
     palco: rgb(0xd7d9dd),
-    forte: rgb(0xf0f0f0),
+    forte: rgb(0xdde1e8),
     texto_medio: rgb(0x454e5c),
     alerta: rgb(0xe2a336),
-    sucesso_forte: rgb(0x34c494),
+    sucesso_forte: rgb(0x0b8f62),
 };
 
 // --- Wallust Parser e integração dinâmica ---
@@ -508,7 +519,7 @@ pub fn recarrega_wallust() -> bool {
 pub struct InfoTema {
     pub id: String,
     pub nome: String,
-    pub chips: [Color; 3], // fundo, lateral/elevado, destaque
+    pub cores: Cores, // fundo, lateral/elevado, destaque
     pub eh_wallust: bool,
 }
 
@@ -519,7 +530,7 @@ pub fn lista_temas() -> Vec<InfoTema> {
         lista.push(InfoTema {
             id: "wallust".to_string(),
             nome: "Wallust (Sistema)".to_string(),
-            chips: [w.fundo, w.elevado, w.destaque],
+            cores: w,
             eh_wallust: true,
         });
     }
@@ -542,7 +553,7 @@ pub fn lista_temas() -> Vec<InfoTema> {
         lista.push(InfoTema {
             id: id.to_string(),
             nome: nome.to_string(),
-            chips: [c.fundo, c.elevado, c.destaque],
+            cores: c,
             eh_wallust: false,
         });
     }
@@ -550,7 +561,7 @@ pub fn lista_temas() -> Vec<InfoTema> {
     lista
 }
 
-// --- Persistência em disco (~/.config/lincast-chat/tema.json) ---
+// --- Persistência em disco (~/.config/linchat/tema.json) ---
 
 use crate::ui::layout::Densidade;
 
@@ -564,6 +575,9 @@ pub struct ConfigAparencia {
     pub tema: String,
     #[serde(default)]
     pub densidade: Densidade,
+    /// 0 in files from before the Discord colors became the default.
+    #[serde(default)]
+    pub versao: u8,
 }
 
 impl Default for ConfigAparencia {
@@ -571,12 +585,25 @@ impl Default for ConfigAparencia {
         Self {
             tema: "padrao".to_string(),
             densidade: Densidade::Confortavel,
+            versao: 1,
         }
     }
 }
 
+/// "Grafite" used to be the default and was written to the file even when the
+/// person had never picked a theme: those move to the new default, once.
+fn migra(mut cfg: ConfigAparencia) -> ConfigAparencia {
+    if cfg.versao == 0 {
+        cfg.versao = 1;
+        if cfg.tema == "grafite" {
+            cfg.tema = padrao_tema();
+        }
+    }
+    cfg
+}
+
 fn arquivo_tema() -> Option<PathBuf> {
-    let dir = directories::ProjectDirs::from("", "", "lincast-chat")?;
+    let dir = directories::ProjectDirs::from("", "", "linchat")?;
     let arq = dir.config_dir().join("tema.json");
     if let Some(parent) = arq.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -591,6 +618,7 @@ pub fn salva_aparencia(tema_id: &str, densidade: Densidade) {
     let cfg = ConfigAparencia {
         tema: tema_id.to_string(),
         densidade,
+        versao: 1,
     };
     if let Ok(json) = serde_json::to_string_pretty(&cfg) {
         let _ = std::fs::write(caminho, json);
@@ -612,7 +640,7 @@ pub fn carrega_aparencia_salva() -> ConfigAparencia {
         && let Ok(conteudo) = std::fs::read_to_string(caminho)
         && let Ok(cfg) = serde_json::from_str::<ConfigAparencia>(&conteudo)
     {
-        cfg
+        migra(cfg)
     } else {
         ConfigAparencia::default()
     }
@@ -628,7 +656,7 @@ pub fn carrega_tema_salvo() {
 pub fn tema_iced() -> Theme {
     let c = cores();
     Theme::custom(
-        "Lincast Chat",
+        "Linchat",
         iced::theme::Palette {
             background: c.fundo,
             text: c.texto,
@@ -642,6 +670,14 @@ pub fn tema_iced() -> Theme {
 
 /// Fonte do app: Figtree, embutida (licença OFL em `assets/fonts`).
 pub const FONTE: iced::Font = iced::Font::with_name("Figtree");
+pub const ARQUIVOS_DA_FONTE: [&[u8]; 6] = [
+    include_bytes!("../assets/fonts/Figtree-Regular.ttf"),
+    include_bytes!("../assets/fonts/Figtree-Medium.ttf"),
+    include_bytes!("../assets/fonts/Figtree-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/Figtree-Bold.ttf"),
+    include_bytes!("../assets/fonts/Figtree-Italic.ttf"),
+    include_bytes!("../assets/fonts/Figtree-BoldItalic.ttf"),
+];
 /// Emoji sempre com a Noto Color Emoji: no fallback automático a DejaVu Sans
 /// e a Font Awesome vêm antes e desenham boa parte dos emojis só em contorno.
 pub const FONTE_EMOJI: iced::Font = iced::Font::with_name("Noto Color Emoji");
@@ -678,9 +714,8 @@ pub fn trechos_de_emoji(s: &str) -> Vec<(bool, &str)> {
 pub const RAIO: f32 = 8.0;
 pub const RAIO_GRANDE: f32 = 12.0;
 
-/// Tamanhos de texto do protótipo: 15px no corpo do chat, 12px nos rótulos
-/// em maiúsculas.
-pub const TEXTO_CHAT: f32 = 15.0;
+/// 16 px in the chat, like Discord; 12 px in the small labels.
+pub const TEXTO_CHAT: f32 = 16.0;
 pub const TEXTO_ROTULO: f32 = 12.0;
 
 fn borda(cor: Color, raio: f32) -> Border {
@@ -691,22 +726,45 @@ fn borda(cor: Color, raio: f32) -> Border {
     }
 }
 
-/// Contorno do botão com o mouse em cima: o retorno visual que faltava.
-fn contorno_hover(c: &Cores, raio: f32) -> Border {
-    Border {
-        color: mistura(c.borda, c.texto, 0.45),
-        width: 1.0,
-        radius: Radius::from(raio),
+/// Shadow that lifts a popup or window off the page (there is no outline).
+pub fn sombra() -> Shadow {
+    let escuro = luminancia(cores().fundo) < 0.5;
+    Shadow {
+        color: Color::from_rgba(0.0, 0.0, 0.0, if escuro { 0.5 } else { 0.18 }),
+        offset: iced::Vector::new(0.0, 8.0),
+        blur_radius: 24.0,
     }
 }
 
-/// Brilho em volta dos botões coloridos com o mouse em cima.
-fn brilho(cor: Color) -> Shadow {
-    Shadow {
-        color: Color { a: 0.45, ..cor },
-        offset: iced::Vector::new(0.0, 0.0),
-        blur_radius: 10.0,
+/// Translucent `cor` that, over `base`, looks like `quanto` of it. The GPU
+/// blends in linear light, where a light color at 10% over a dark page reads
+/// closer to 35%; this finds the alpha that gives the intended result.
+pub fn veu_sobre(base: Color, cor: Color, quanto: f32) -> Color {
+    let linear = |c: Color| {
+        let f = |v: f32| v.powf(2.2);
+        0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
+    };
+    let (b, c) = (linear(base), linear(cor));
+    let a = if (c - b).abs() < 0.001 {
+        quanto
+    } else {
+        (linear(mistura(base, cor, quanto)) - b) / (c - b)
+    };
+    Color {
+        a: a.clamp(0.0, 1.0),
+        ..cor
     }
+}
+
+/// `veu_sobre` the page background, which popups and columns are close to.
+pub fn veu(cor: Color, quanto: f32) -> Color {
+    veu_sobre(cores().fundo, cor, quanto)
+}
+
+/// Moves a fill one step towards the text color: lighter on dark themes,
+/// darker on light ones, so every hover reads on every theme.
+pub fn realca(fundo: Color, quanto: f32) -> Color {
+    mistura(fundo, cores().texto, quanto)
 }
 
 fn sem_borda(raio: f32) -> Border {
@@ -737,6 +795,29 @@ pub fn cor_link() -> Color {
     } else {
         mistura(c.destaque, Color::BLACK, 0.1)
     }
+}
+
+/// Names and rows: heavier than the text, lighter than a title.
+pub fn media() -> iced::Font {
+    iced::Font {
+        weight: iced::font::Weight::Medium,
+        ..FONTE
+    }
+}
+
+/// `@name` in a text.
+pub fn cor_mencao() -> Color {
+    let c = cores();
+    if luminancia(c.fundo) < 0.5 {
+        mistura(c.destaque, Color::WHITE, 0.5)
+    } else {
+        mistura(c.destaque, Color::BLACK, 0.15)
+    }
+}
+
+pub fn fundo_mencao(hover: bool) -> Color {
+    let c = cores();
+    mistura(c.fundo, c.destaque, if hover { 0.65 } else { 0.28 })
 }
 
 /// Horário e informação de rodapé: um pouco abaixo do `texto_fraco`.
@@ -776,15 +857,34 @@ pub fn cor_de_avatar(chave: &str) -> Color {
 
 // --- contêineres ------------------------------------------------------------
 
-/// Cartão flutuante (popup, menu, barra): fundo lateral, borda fina e canto
-/// arredondado. Para colunas de borda a borda use `painel_lateral_reto`.
+/// Cartão (barra, aviso) sobre a página: um degrau de fundo e canto redondo.
+/// Para colunas de borda a borda use `painel_lateral_reto`.
 pub fn painel_lateral(_: &Theme) -> container::Style {
     let c = cores();
     container::Style {
         background: Some(Background::Color(c.lateral)),
         text_color: Some(c.texto),
-        border: borda(c.borda, RAIO_GRANDE),
+        border: sem_borda(RAIO_GRANDE),
         ..Default::default()
+    }
+}
+
+/// Block one step above the window behind it.
+pub fn painel_elevado(_: &Theme) -> container::Style {
+    let c = cores();
+    container::Style {
+        background: Some(Background::Color(c.elevado)),
+        text_color: Some(c.texto),
+        border: sem_borda(RAIO),
+        ..Default::default()
+    }
+}
+
+/// [`painel_elevado`] with the big corners of a card.
+pub fn painel_elevado_grande(t: &Theme) -> container::Style {
+    container::Style {
+        border: sem_borda(RAIO_GRANDE),
+        ..painel_elevado(t)
     }
 }
 
@@ -803,7 +903,7 @@ pub fn painel_lateral_reto(_: &Theme) -> container::Style {
 pub fn painel_membros(_: &Theme) -> container::Style {
     let c = cores();
     container::Style {
-        background: Some(Background::Color(mistura(c.lateral, c.fundo, 0.45))),
+        background: Some(Background::Color(c.fundo)),
         text_color: Some(c.texto),
         ..Default::default()
     }
@@ -818,17 +918,47 @@ pub fn painel_principal(_: &Theme) -> container::Style {
     }
 }
 
-/// Balão de dica (tooltip): escuro, borda fina e canto arredondado.
+/// Popup or menu floating over the page: lighter than what is under it, with
+/// a shadow instead of an outline.
+pub fn flutuante(_: &Theme) -> container::Style {
+    let c = cores();
+    container::Style {
+        background: Some(Background::Color(c.elevado)),
+        text_color: Some(c.texto),
+        border: sem_borda(RAIO_GRANDE),
+        shadow: sombra(),
+        ..Default::default()
+    }
+}
+
+/// Recessed area inside a window (segmented buttons sit in it).
+pub fn poco(_: &Theme) -> container::Style {
+    let c = cores();
+    container::Style {
+        background: Some(Background::Color(Color {
+            a: if luminancia(c.fundo) < 0.5 {
+                0.28
+            } else {
+                0.08
+            },
+            ..Color::BLACK
+        })),
+        border: sem_borda(RAIO),
+        ..Default::default()
+    }
+}
+
+/// Balão de dica (tooltip).
 pub fn dica(_: &Theme) -> container::Style {
     let c = cores();
     container::Style {
-        background: Some(Background::Color(mistura(c.fundo, Color::BLACK, 0.35))),
-        text_color: Some(c.texto),
-        border: borda(c.borda, RAIO),
+        background: Some(Background::Color(c.forte)),
+        text_color: Some(texto_forte()),
+        border: sem_borda(RAIO),
         shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.4),
-            offset: iced::Vector::new(0.0, 2.0),
-            blur_radius: 8.0,
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.3),
+            offset: iced::Vector::new(0.0, 4.0),
+            blur_radius: 12.0,
         },
         ..Default::default()
     }
@@ -838,29 +968,6 @@ pub fn dica(_: &Theme) -> container::Style {
 pub fn divisoria(_: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(cores().borda)),
-        ..Default::default()
-    }
-}
-
-/// Caixa de aviso de erro: texto na cor de perigo, sem fundo berrante.
-pub fn aviso_erro(_: &Theme) -> container::Style {
-    let c = cores();
-    container::Style {
-        background: Some(Background::Color(mistura(c.fundo, c.perigo, 0.10))),
-        text_color: Some(c.perigo),
-        border: borda(mistura(c.fundo, c.perigo, 0.35), RAIO_GRANDE),
-        ..Default::default()
-    }
-}
-
-/// Caixa de aviso / alerta: fundo sutil e borda em tom âmbar/aviso.
-pub fn aviso_alerta(_: &Theme) -> container::Style {
-    let c = cores();
-    let cor_alerta = Color::from_rgb8(0xd9, 0x9b, 0x26);
-    container::Style {
-        background: Some(Background::Color(mistura(c.fundo, cor_alerta, 0.12))),
-        text_color: Some(c.texto),
-        border: borda(mistura(c.fundo, cor_alerta, 0.40), RAIO_GRANDE),
         ..Default::default()
     }
 }
@@ -887,10 +994,9 @@ pub fn destaque_sussurro(_: &Theme) -> container::Style {
 
 /// Moldura do vídeo de quem está apresentando.
 pub fn moldura_video(_: &Theme) -> container::Style {
-    let c = cores();
     container::Style {
         background: Some(Background::Color(Color::BLACK)),
-        border: borda(c.borda, RAIO_GRANDE),
+        border: sem_borda(RAIO),
         ..Default::default()
     }
 }
@@ -910,8 +1016,8 @@ pub fn linha_divisor_nao_lidas(_: &Theme) -> container::Style {
 pub fn botao_primario(_: &Theme, status: button::Status) -> button::Style {
     let c = cores();
     let fundo = match status {
-        button::Status::Hovered => mistura(c.destaque, Color::WHITE, 0.08),
-        button::Status::Pressed => mistura(c.destaque, Color::BLACK, 0.10),
+        button::Status::Hovered => mistura(c.destaque, Color::BLACK, 0.14),
+        button::Status::Pressed => mistura(c.destaque, Color::BLACK, 0.26),
         button::Status::Disabled => mistura(c.elevado, c.destaque, 0.25),
         button::Status::Active => c.destaque,
     };
@@ -923,54 +1029,107 @@ pub fn botao_primario(_: &Theme, status: button::Status) -> button::Style {
             c.sobre_destaque
         },
         border: sem_borda(RAIO),
-        shadow: if status == button::Status::Hovered {
-            brilho(c.destaque)
-        } else {
-            Shadow::default()
-        },
+        shadow: Shadow::default(),
         snap: true,
     }
 }
 
-/// Ação secundária: contorno neutro, sem cor.
+/// Confirms something good: joining a call, saving.
+pub fn botao_sucesso(_: &Theme, status: button::Status) -> button::Style {
+    let verde = rgb(0x248046);
+    button::Style {
+        background: Some(Background::Color(match status {
+            button::Status::Active => verde,
+            button::Status::Hovered => mistura(verde, Color::BLACK, 0.16),
+            button::Status::Pressed => mistura(verde, Color::BLACK, 0.28),
+            button::Status::Disabled => mistura(cores().elevado, verde, 0.35),
+        })),
+        text_color: Color::WHITE,
+        border: sem_borda(RAIO),
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+/// Text that acts as a button: only the color answers to the mouse.
+pub fn botao_link(_: &Theme, status: button::Status) -> button::Style {
+    let c = cores();
+    button::Style {
+        background: None,
+        text_color: match status {
+            button::Status::Active => c.texto_medio,
+            button::Status::Disabled => c.texto_fraco,
+            _ => c.texto,
+        },
+        border: sem_borda(RAIO),
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+/// Ação secundária: preenchido e neutro.
 pub fn botao_secundario(_: &Theme, status: button::Status) -> button::Style {
     let c = cores();
     let fundo = match status {
-        button::Status::Hovered => Some(Background::Color(mistura(c.elevado, c.texto, 0.08))),
-        button::Status::Pressed => Some(Background::Color(mistura(c.elevado, Color::BLACK, 0.15))),
-        _ => None,
+        button::Status::Hovered => realca(c.forte, 0.10),
+        button::Status::Pressed => realca(c.forte, 0.17),
+        button::Status::Disabled => mistura(c.forte, c.fundo, 0.5),
+        button::Status::Active => c.forte,
     };
     button::Style {
-        background: fundo,
+        background: Some(Background::Color(fundo)),
         text_color: if status == button::Status::Disabled {
             c.texto_fraco
         } else {
             c.texto
         },
-        border: if status == button::Status::Hovered {
-            contorno_hover(&c, RAIO)
-        } else {
-            borda(c.borda, RAIO)
-        },
+        border: sem_borda(RAIO),
         shadow: Shadow::default(),
         snap: true,
     }
 }
 
-/// Item de lista (sala, pessoa): sem fundo até passar o mouse.
+/// Item de lista (sala, pessoa): sem fundo até passar o mouse. Translucent, so
+/// it reads on the page, on a popup and on a card alike.
 pub fn item_de_lista(_: &Theme, status: button::Status) -> button::Style {
     let c = cores();
-    let fundo = match status {
-        button::Status::Hovered => Some(Background::Color(mistura(c.elevado, c.texto, 0.08))),
-        button::Status::Pressed => Some(Background::Color(mistura(c.elevado, c.borda, 0.5))),
-        _ => None,
+    let a = match status {
+        button::Status::Hovered => 0.08,
+        button::Status::Pressed => 0.14,
+        _ => 0.0,
     };
     button::Style {
-        background: fundo,
+        background: (a > 0.0).then_some(Background::Color(veu(c.texto, a))),
         text_color: c.texto,
         border: sem_borda(RAIO),
         shadow: Shadow::default(),
         snap: true,
+    }
+}
+
+/// Tab or section picker: plain text until hovered, filled when it is the one
+/// on screen.
+pub fn aba(ativa: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |t, status| {
+        let mut e = item_de_lista(t, status);
+        if ativa {
+            e.background = Some(Background::Color(veu(cores().texto, 0.12)));
+            e.text_color = texto_forte();
+        } else if status == button::Status::Active {
+            e.text_color = cores().texto_medio;
+        }
+        e
+    }
+}
+
+/// `aba` whose fill is drawn below it by `efeitos::com_marca`.
+pub fn aba_solta(ativa: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |t, status| {
+        let mut e = aba(ativa)(t, status);
+        if ativa {
+            e.background = None;
+        }
+        e
     }
 }
 
@@ -986,16 +1145,6 @@ pub fn botao_transparente(_: &Theme, _: button::Status) -> button::Style {
     }
 }
 
-/// Como `item_de_lista`, com o contorno de hover (cartão clicável).
-pub fn item_de_lista_hover(t: &Theme, status: button::Status) -> button::Style {
-    let c = cores();
-    let mut st = item_de_lista(t, status);
-    if status == button::Status::Hovered {
-        st.border = contorno_hover(&c, RAIO);
-    }
-    st
-}
-
 /// Botão de ícone da barra de controles. `ligado` = estado que merece atenção
 /// (mudo, ensurdecido, apresentando): é aí que a cor aparece, e só aí.
 pub fn botao_icone(
@@ -1004,26 +1153,22 @@ pub fn botao_icone(
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let c = cores();
-        let base = if perigoso {
-            Some(mistura(c.lateral, c.perigo, 0.18))
+        let (cor, base) = if perigoso {
+            (c.perigo, 0.16)
         } else if ligado {
             // Ligado é neutro (fundo mais claro, ícone branco): a cor de
             // destaque fica só para botão de ação e link.
-            Some(mistura(c.elevado, c.texto, 0.12))
+            (c.texto, 0.12)
         } else {
-            None
+            (c.texto, 0.0)
         };
-        let fundo = match status {
-            button::Status::Hovered => Some(
-                base.map(|b| mistura(b, Color::WHITE, 0.12))
-                    .unwrap_or_else(|| mistura(c.elevado, c.texto, 0.14)),
-            ),
-            // Afunda ao clicar: mais escuro que o repouso.
-            button::Status::Pressed => Some(mistura(base.unwrap_or(c.elevado), Color::BLACK, 0.18)),
+        let a = match status {
+            button::Status::Hovered => base + 0.10,
+            button::Status::Pressed => base + 0.18,
             _ => base,
         };
         button::Style {
-            background: fundo.map(Background::Color),
+            background: (a > 0.0).then_some(Background::Color(veu(cor, a))),
             text_color: if perigoso {
                 c.perigo
             } else if ligado {
@@ -1033,11 +1178,7 @@ pub fn botao_icone(
             } else {
                 c.texto_fraco
             },
-            border: if status == button::Status::Hovered {
-                contorno_hover(&c, RAIO)
-            } else {
-                sem_borda(RAIO)
-            },
+            border: sem_borda(RAIO),
             shadow: Shadow::default(),
             snap: true,
         }
@@ -1046,15 +1187,15 @@ pub fn botao_icone(
 
 // --- campos -----------------------------------------------------------------
 
-pub fn campo(_: &Theme, status: text_input::Status) -> text_input::Style {
+pub fn campo(t: &Theme, status: text_input::Status) -> text_input::Style {
     let c = cores();
     let contorno = match status {
         text_input::Status::Focused { .. } => mistura(c.borda, c.destaque, 0.7),
         text_input::Status::Hovered => mistura(c.borda, c.texto_fraco, 0.3),
-        _ => c.borda,
+        _ => Color::TRANSPARENT,
     };
     text_input::Style {
-        background: Background::Color(c.elevado),
+        background: poco(t).background.unwrap_or(Background::Color(c.elevado)),
         border: borda(contorno, RAIO),
         icon: c.texto_fraco,
         placeholder: c.texto_fraco,
@@ -1063,16 +1204,78 @@ pub fn campo(_: &Theme, status: text_input::Status) -> text_input::Style {
     }
 }
 
+/// Field darker than the surface it is on, with a thin outline that turns blue
+/// while typing.
+pub fn campo_escuro(t: &Theme, status: text_input::Status) -> text_input::Style {
+    let c = cores();
+    let contorno = match status {
+        text_input::Status::Focused { .. } => c.destaque,
+        text_input::Status::Hovered => mistura(c.borda, c.texto_fraco, 0.35),
+        _ => mistura(c.borda, c.texto_fraco, 0.1),
+    };
+    text_input::Style {
+        background: Background::Color(mistura(c.fundo, c.lateral, 0.4)),
+        border: borda(contorno, RAIO),
+        ..campo(t, status)
+    }
+}
+
+/// Search field of a bar: a light veil, and the accent around it in focus.
+pub fn campo_da_barra(t: &Theme, status: text_input::Status) -> text_input::Style {
+    let c = cores();
+    let contorno = match status {
+        text_input::Status::Focused { .. } => c.destaque,
+        _ => Color::TRANSPARENT,
+    };
+    text_input::Style {
+        background: Background::Color(veu(c.texto, 0.07)),
+        border: borda(contorno, RAIO),
+        ..campo(t, status)
+    }
+}
+
 /// Campo de escrever mensagem: a camada mais clara, sem contorno em repouso
 /// (só um contorno discreto com foco), como a caixa de mensagem do Discord.
 pub fn campo_mensagem(t: &Theme, status: text_input::Status) -> text_input::Style {
+    text_input::Style {
+        background: Background::Color(Color::TRANSPARENT),
+        border: sem_borda(0.0),
+        ..campo(t, status)
+    }
+}
+
+/// Checkbox: filled with the accent when on, an empty box that reacts to the
+/// mouse when off.
+pub fn caixa_de_marcar(
+    _: &Theme,
+    status: iced::widget::checkbox::Status,
+) -> iced::widget::checkbox::Style {
+    use iced::widget::checkbox::{Status, Style};
     let c = cores();
-    let mut st = campo(t, status);
-    st.border = match status {
-        text_input::Status::Focused { .. } => borda(mistura(c.elevado, c.texto, 0.12), RAIO),
-        _ => borda(c.elevado, RAIO),
+    let (marcada, hover, desligada) = match status {
+        Status::Active { is_checked } => (is_checked, false, false),
+        Status::Hovered { is_checked } => (is_checked, true, false),
+        Status::Disabled { is_checked } => (is_checked, false, true),
     };
-    st
+    let fundo = match (marcada, hover) {
+        (true, false) => c.destaque,
+        (true, true) => mistura(c.destaque, Color::BLACK, 0.14),
+        (false, _) => Color::TRANSPARENT,
+    };
+    Style {
+        background: Background::Color(fundo),
+        icon_color: c.sobre_destaque,
+        border: Border {
+            color: if marcada {
+                fundo
+            } else {
+                mistura(c.texto_fraco, c.texto, if hover { 1.0 } else { 0.0 })
+            },
+            width: 1.5,
+            radius: Radius::from(5.0),
+        },
+        text_color: Some(if desligada { c.texto_fraco } else { c.texto }),
+    }
 }
 
 /// Caixa de seleção (pick_list): fechada parece um campo; aberta, o menu
@@ -1086,13 +1289,13 @@ pub fn lista_suspensa(
     let contorno = match status {
         Status::Opened { .. } => c.destaque,
         Status::Hovered => mistura(c.borda, c.texto_fraco, 0.4),
-        Status::Active => c.borda,
+        Status::Active => Color::TRANSPARENT,
     };
     iced::widget::pick_list::Style {
         text_color: c.texto,
         placeholder_color: c.texto_fraco,
         handle_color: c.texto_fraco,
-        background: Background::Color(c.elevado),
+        background: Background::Color(c.forte),
         border: borda(contorno, RAIO),
     }
 }
@@ -1100,38 +1303,12 @@ pub fn lista_suspensa(
 pub fn menu_suspenso(_: &Theme) -> iced::overlay::menu::Style {
     let c = cores();
     iced::overlay::menu::Style {
-        background: Background::Color(c.lateral),
-        border: Border {
-            color: c.borda,
-            width: 1.0,
-            radius: RAIO.into(),
-        },
+        background: Background::Color(c.forte),
+        border: sem_borda(RAIO),
         text_color: c.texto,
-        selected_text_color: c.sobre_destaque,
-        selected_background: Background::Color(c.destaque),
-        shadow: iced::Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.4),
-            offset: iced::Vector::new(0.0, 4.0),
-            blur_radius: 14.0,
-        },
-    }
-}
-
-/// Campo de busca da coluna da esquerda: fundo no degrau mais fundo, sem
-/// contorno até ganhar foco (`.find` do protótipo).
-pub fn campo_busca(_: &Theme, status: text_input::Status) -> text_input::Style {
-    let c = cores();
-    let contorno = match status {
-        text_input::Status::Focused { .. } => c.destaque,
-        _ => Color::TRANSPARENT,
-    };
-    text_input::Style {
-        background: Background::Color(c.palco),
-        border: borda(contorno, RAIO),
-        icon: c.texto_fraco,
-        placeholder: c.texto_fraco,
-        value: c.texto,
-        selection: mistura(c.palco, c.destaque, 0.4),
+        selected_text_color: texto_forte(),
+        selected_background: Background::Color(realca(c.forte, 0.12)),
+        shadow: sombra(),
     }
 }
 
@@ -1141,11 +1318,17 @@ pub fn campo_busca(_: &Theme, status: text_input::Status) -> text_input::Style {
 pub fn rolagem(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
     let c = cores();
     let mut s = scrollable::default(theme, status);
+    // Quiet until the mouse is over the area.
+    let polegar = match status {
+        scrollable::Status::Active { .. } => c.forte,
+        scrollable::Status::Hovered { .. } => mistura(c.forte, c.texto, 0.18),
+        scrollable::Status::Dragged { .. } => mistura(c.forte, c.texto, 0.35),
+    };
     for trilho in [&mut s.vertical_rail, &mut s.horizontal_rail] {
         trilho.background = None;
         trilho.border = sem_borda(3.0);
         trilho.scroller.border = sem_borda(3.0);
-        trilho.scroller.background = Background::Color(c.borda);
+        trilho.scroller.background = Background::Color(polegar);
     }
     s
 }
@@ -1168,15 +1351,21 @@ pub fn estilo_slider(_theme: &Theme, status: slider::Status) -> slider::Style {
     };
     slider::Style {
         rail: slider::Rail {
-            backgrounds: (Background::Color(destaque), Background::Color(c.elevado)),
+            backgrounds: (Background::Color(destaque), Background::Color(c.forte)),
             width: 4.0,
             border: sem_borda(2.0),
         },
         handle: slider::Handle {
-            shape: slider::HandleShape::Circle { radius: 6.0 },
-            background: Background::Color(destaque),
+            shape: slider::HandleShape::Circle {
+                radius: if status == slider::Status::Active {
+                    7.0
+                } else {
+                    8.5
+                },
+            },
+            background: Background::Color(Color::WHITE),
             border_width: 1.0,
-            border_color: c.borda,
+            border_color: mistura(c.forte, Color::BLACK, 0.12),
         },
     }
 }
@@ -1185,8 +1374,8 @@ pub fn estilo_slider(_theme: &Theme, status: slider::Status) -> slider::Style {
 pub fn botao_perigo(_: &Theme, status: button::Status) -> button::Style {
     let c = cores();
     let fundo = match status {
-        button::Status::Hovered => mistura(c.perigo, Color::WHITE, 0.08),
-        button::Status::Pressed => mistura(c.perigo, Color::BLACK, 0.10),
+        button::Status::Hovered => mistura(c.perigo, Color::BLACK, 0.14),
+        button::Status::Pressed => mistura(c.perigo, Color::BLACK, 0.26),
         button::Status::Disabled => mistura(c.elevado, c.perigo, 0.25),
         button::Status::Active => c.perigo,
     };
@@ -1198,11 +1387,7 @@ pub fn botao_perigo(_: &Theme, status: button::Status) -> button::Style {
             Color::WHITE
         },
         border: sem_borda(RAIO),
-        shadow: if status == button::Status::Hovered {
-            brilho(c.perigo)
-        } else {
-            Shadow::default()
-        },
+        shadow: Shadow::default(),
         snap: true,
     }
 }
@@ -1225,64 +1410,64 @@ pub fn botao_nao_lidas(_: &Theme, status: button::Status) -> button::Style {
     }
 }
 
-/// Botão de opção de enquete com destaque de borda e fundo quando já votada.
-pub fn opcao_enquete(votada: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+/// The bar that takes back to the newest message.
+pub fn botao_do_presente(_: &Theme, status: button::Status) -> button::Style {
+    let c = cores();
+    let fundo = match status {
+        button::Status::Hovered => mistura(c.forte, c.texto, 0.08),
+        button::Status::Pressed => mistura(c.forte, c.lateral, 0.3),
+        _ => c.forte,
+    };
+    button::Style {
+        background: Some(Background::Color(fundo)),
+        text_color: c.texto,
+        border: borda(Color::TRANSPARENT, RAIO),
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+/// Border of the chosen answer of a poll: the accent, lighter.
+pub fn borda_escolhida() -> Color {
+    mistura(cores().destaque, Color::WHITE, 0.32)
+}
+
+/// Background of an answer of a poll.
+pub fn resposta() -> Color {
+    realca(cores().elevado, 0.04)
+}
+
+/// An answer of a poll that can still be chosen.
+pub fn opcao_enquete(escolhida: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
-        let c = cores();
-        let base = if votada {
-            mistura(c.destaque, c.lateral, 0.25)
-        } else {
-            c.elevado
-        };
+        let base = resposta();
         let fundo = match status {
-            button::Status::Hovered => mistura(base, Color::WHITE, 0.08),
-            button::Status::Pressed => mistura(base, Color::BLACK, 0.10),
+            button::Status::Hovered => realca(base, 0.05),
+            button::Status::Pressed => realca(base, 0.10),
             _ => base,
         };
-        let borda_cor = if votada { c.destaque } else { c.borda };
+        let contorno = if escolhida { borda_escolhida() } else { fundo };
         button::Style {
             background: Some(Background::Color(fundo)),
-            text_color: c.texto,
-            border: borda(borda_cor, RAIO),
+            text_color: cores().texto,
+            border: borda(contorno, RAIO),
             shadow: Shadow::default(),
             snap: true,
         }
     }
 }
 
-pub fn medidor_fundo(_: &Theme) -> container::Style {
-    let c = cores();
-    container::Style {
-        background: Some(Background::Color(c.fundo)),
-        border: borda(c.borda, 4.0),
-        ..Default::default()
-    }
-}
+#[cfg(test)]
+mod testes_do_veu {
+    use super::*;
 
-pub fn medidor_preenchimento(_: &Theme) -> container::Style {
-    let c = cores();
-    container::Style {
-        background: Some(Background::Color(c.destaque)),
-        border: sem_borda(3.0),
-        ..Default::default()
-    }
-}
-
-/// Anel indicador de quem está falando para avatares e molduras de vídeo.
-pub fn anel_fala(falando: bool) -> impl Fn(&Theme) -> container::Style {
-    move |_| {
-        let c = cores();
-        if falando {
-            container::Style {
-                border: borda(c.sucesso, 2.0),
-                ..Default::default()
-            }
-        } else {
-            container::Style {
-                border: sem_borda(2.0),
-                ..Default::default()
-            }
-        }
+    #[test]
+    fn the_veil_ends_up_at_the_perceived_mix() {
+        let (base, cor) = (rgb(0x1a1a1e), rgb(0xdbdee1));
+        let v = veu_sobre(base, cor, 0.1);
+        let g = |b: f32, c: f32| (b.powf(2.2) * (1.0 - v.a) + c.powf(2.2) * v.a).powf(1.0 / 2.2);
+        assert!((g(base.g, cor.g) - mistura(base, cor, 0.1).g).abs() < 0.01);
+        assert_eq!(veu_sobre(base, cor, 0.0).a, 0.0);
     }
 }
 
@@ -1349,6 +1534,14 @@ mod tests {
         assert!(ids.contains(&"dracula"));
         assert!(ids.contains(&"catppuccin"));
         assert!(ids.contains(&"tokyo-night"));
+    }
+
+    #[test]
+    fn grafite_antigo_vira_o_padrao_so_uma_vez() {
+        let le = |j: &str| migra(serde_json::from_str(j).unwrap()).tema;
+        assert_eq!(le(r#"{"tema":"grafite"}"#), "padrao");
+        assert_eq!(le(r#"{"tema":"grafite","versao":1}"#), "grafite");
+        assert_eq!(le(r#"{"tema":"nord"}"#), "nord");
     }
 
     #[test]

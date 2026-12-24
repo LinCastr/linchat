@@ -23,6 +23,8 @@
 #include "api/audio_codecs/builtin_audio_decoder_factory.h"
 #include "api/audio_codecs/builtin_audio_encoder_factory.h"
 #include "api/audio/builtin_audio_processing_builder.h"
+#include "modules/audio_processing/audio_buffer.h"
+#include "webrtc-sys/src/webrtc.rs.h"
 #include "api/create_modular_peer_connection_factory.h"
 #include "api/environment/environment_factory.h"
 #include "api/field_trials_view.h"
@@ -48,6 +50,30 @@
 #include "webrtc-sys/src/peer_connection_factory.rs.h"
 
 namespace livekit_ffi {
+
+namespace {
+// Hands the microphone, already without echo, to the app (`set_mic_filter`).
+class MicFilter final : public webrtc::CustomProcessing {
+ public:
+  void Initialize(int sample_rate_hz, int num_channels) override {
+    sample_rate_hz_ = sample_rate_hz;
+  }
+
+  void Process(webrtc::AudioBuffer* audio) override {
+    const size_t n = audio->num_frames();
+    float* const* channels = audio->channels();
+    filter_mic(rust::Slice<float>(channels[0], n), sample_rate_hz_);
+    for (size_t c = 1; c < audio->num_channels(); ++c) {
+      std::copy_n(channels[0], n, channels[c]);
+    }
+  }
+
+  std::string ToString() const override { return "MicFilter"; }
+
+ private:
+  int sample_rate_hz_ = 0;
+};
+}  // namespace
 namespace {
 
 constexpr char kForcePlayoutDelayFieldTrial[] =
@@ -192,7 +218,10 @@ PeerConnectionFactory::PeerConnectionFactory(
       std::move(std::make_unique<livekit_ffi::VideoDecoderFactory>());
   dependencies.audio_encoder_factory = webrtc::CreateBuiltinAudioEncoderFactory();
   dependencies.audio_decoder_factory = webrtc::CreateBuiltinAudioDecoderFactory();
-  dependencies.audio_processing_builder = std::make_unique<webrtc::BuiltinAudioProcessingBuilder>();
+  // Linchat: the app's noise suppression, after WebRTC cancelled the echo.
+  auto processing = std::make_unique<webrtc::BuiltinAudioProcessingBuilder>();
+  processing->SetCapturePostProcessing(std::make_unique<MicFilter>());
+  dependencies.audio_processing_builder = std::move(processing);
 
   webrtc::EnableMedia(dependencies);
   peer_factory_ =

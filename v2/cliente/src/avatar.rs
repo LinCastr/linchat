@@ -1,7 +1,7 @@
 //! Cache de imagens de perfil e de grupo (avatar, ícone).
 //!
 //! Duas camadas: memória (`Handle` pronto para o iced) e disco
-//! (`<cache>/lincast-chat/avatares/<hash>.bin`). A chave é a URL inteira, que
+//! (`<cache>/linchat/avatares/<hash>.bin`). A chave é a URL inteira, que
 //! já traz o `?v=` do servidor: foto nova é URL nova, então nada precisa ser
 //! invalidado à mão. Acesso global, igual ao tema, para o desenho (que só tem
 //! `&self`) poder consultar sem receber o cache por parâmetro.
@@ -19,6 +19,7 @@ const VALIDADE_NO_DISCO: Duration = Duration::from_secs(30 * 24 * 3600);
 #[derive(Default)]
 pub struct CacheDeImagens {
     memoria: HashMap<String, Handle>,
+    cores: HashMap<String, iced::Color>,
     pendentes: HashSet<String>,
     falhas: HashSet<String>,
 }
@@ -29,6 +30,32 @@ static CACHE: LazyLock<RwLock<CacheDeImagens>> =
 /// A imagem pronta para desenhar, se já está na memória.
 pub fn handle(url: &str) -> Option<Handle> {
     CACHE.read().ok()?.memoria.get(url).cloned()
+}
+
+/// Average color of the picture (background of the person's call tile).
+pub fn cor_media(url: &str) -> Option<iced::Color> {
+    CACHE.read().ok()?.cores.get(url).copied()
+}
+
+/// Color that stands for a person who picked none: the one of the photo or,
+/// without a photo, the fixed one of the account.
+pub fn cor_da_pessoa(uid: &str, foto: Option<&str>) -> iced::Color {
+    foto.and_then(cor_media)
+        .unwrap_or_else(|| crate::tema::cor_de_avatar(uid))
+}
+
+fn media(img: &image::DynamicImage) -> iced::Color {
+    let px = img.thumbnail_exact(16, 16).to_rgba8();
+    let mut soma = [0.0_f32; 4];
+    for p in px.pixels() {
+        let a = p[3] as f32 / 255.0;
+        for (s, v) in soma.iter_mut().zip([p[0], p[1], p[2]]) {
+            *s += v as f32 * a;
+        }
+        soma[3] += a;
+    }
+    let n = soma[3].max(1.0) * 255.0;
+    iced::Color::from_rgb(soma[0] / n, soma[1] / n, soma[2] / n)
 }
 
 /// O que desenhar agora: o quadro atual se for GIF animado (e puder andar),
@@ -55,26 +82,42 @@ pub fn precisa_baixar(url: &str) -> bool {
 
 /// Guarda o resultado de um download. Bytes que não decodificam como imagem
 /// contam como falha (e não são gravados no disco).
+pub fn falhou(url: &str) -> bool {
+    CACHE.read().is_ok_and(|c| c.falhas.contains(url))
+}
+
 pub fn guarda(url: &str, bytes: Result<Vec<u8>, String>) {
+    // Decoded before taking the lock: the interface reads the cache to draw.
+    let cor = bytes
+        .as_ref()
+        .ok()
+        .and_then(|b| image::load_from_memory(b).ok())
+        .map(|img| media(&img));
     let Ok(mut c) = CACHE.write() else {
         return;
     };
     c.pendentes.remove(url);
-    match bytes {
-        Ok(b) if image::load_from_memory(&b).is_ok() => {
+    match (bytes, cor) {
+        (Ok(b), Some(cor)) => {
             grava_no_disco(url, &b);
             crate::gifanim::prepara(url, b.clone());
             c.memoria.insert(url.to_string(), Handle::from_bytes(b));
+            c.cores.insert(url.to_string(), cor);
         }
-        Ok(_) => {
+        (Ok(_), None) => {
             log::warn!("[avatar] {url}: resposta não é uma imagem");
             c.falhas.insert(url.to_string());
         }
-        Err(e) => {
+        (Err(e), _) => {
             log::warn!("[avatar] {url}: {e}");
             c.falhas.insert(url.to_string());
         }
     }
+}
+
+/// The file of a picture that was already downloaded.
+pub fn no_disco(url: &str) -> Option<PathBuf> {
+    caminho_no_disco(url).filter(|p| p.exists())
 }
 
 /// Lê do disco, se houver. Usado antes da rede, na tarefa de fundo.
@@ -92,7 +135,7 @@ fn grava_no_disco(url: &str, bytes: &[u8]) {
 }
 
 fn dir_do_cache() -> Option<PathBuf> {
-    let dirs = directories::ProjectDirs::from("", "", "lincast-chat")?;
+    let dirs = directories::ProjectDirs::from("", "", "linchat")?;
     Some(dirs.cache_dir().join("avatares"))
 }
 

@@ -1,7 +1,8 @@
 use crate::tema;
+use crate::ui::fluido::{button, scrollable};
 use iced::mouse::Cursor;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Program, Stroke};
-use iced::widget::{button, column, container, row, scrollable, space, text, text_input};
+use iced::widget::{column, container, row, space, text, text_input};
 use iced::{Color, Element, Length, Point, Rectangle, Theme};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
@@ -182,15 +183,12 @@ impl EstadoRoletas {
     }
 }
 
-fn parse_hex(hex: &str) -> Color {
-    let hex = hex.trim_start_matches('#');
-    if hex.len() == 6 {
-        let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(255);
-        let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(255);
-        let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(255);
-        Color::from_rgb8(r, g, b)
+/// The option as it fits in a slice of the wheel.
+fn curto(op: &str) -> String {
+    if op.chars().count() > 14 {
+        format!("{}…", op.chars().take(12).collect::<String>())
     } else {
-        Color::WHITE
+        op.to_string()
     }
 }
 
@@ -250,7 +248,8 @@ impl<'a> Program<RoletaMsg> for RoletaCanvasProgram<'a> {
                 builder.close();
             });
 
-            let cor_base = parse_hex(CORES_DA_ROLETA[i % CORES_DA_ROLETA.len()]);
+            let cor_base =
+                tema::parse_hex(CORES_DA_ROLETA[i % CORES_DA_ROLETA.len()]).unwrap_or(Color::WHITE);
             let alpha = if self.destaque == Some(i) { 1.0 } else { 0.88 };
             let cor = Color {
                 a: alpha,
@@ -271,11 +270,7 @@ impl<'a> Program<RoletaMsg> for RoletaCanvasProgram<'a> {
             let tx = cx + angulo_texto.cos() * dist_texto;
             let ty = cy + angulo_texto.sin() * dist_texto;
 
-            let texto_curto = if op.len() > 14 {
-                format!("{}…", &op[..12])
-            } else {
-                op.clone()
-            };
+            let texto_curto = curto(op);
 
             frame.fill_text(canvas::Text {
                 content: texto_curto,
@@ -310,32 +305,13 @@ impl<'a> Program<RoletaMsg> for RoletaCanvasProgram<'a> {
 
 /// Renderiza o modal completo de roletas da sala
 pub fn modal_roletas<'a>(estado: &'a EstadoRoletas) -> Element<'a, RoletaMsg> {
-    let topo = row![
-        text("Roletas da sala").size(16).color(tema::cores().texto),
-        text("Ficam salvas na sala. O servidor sorteia o resultado sem forja.")
-            .size(12)
-            .color(tema::cores().texto_fraco),
-        space().width(Length::Fill),
-        button(crate::ui::efeitos::ico(
-            crate::icones::fechar(),
-            14.0,
-            tema::cores().texto_medio
-        ))
-        .on_press(RoletaMsg::Fechar)
-        .style(|_t, _s| button::Style {
-            background: None,
-            text_color: tema::cores().texto_medio,
-            ..Default::default()
-        }),
-    ]
-    .spacing(12)
-    .align_y(iced::Alignment::Center);
+    let topo = crate::ui::efeitos::cabeca_de_janela("Roletas", RoletaMsg::Fechar);
 
     // Coluna esquerda: Lista de roletas
     let mut lista_items = column![].spacing(6);
     if estado.roletas.is_empty() {
         lista_items = lista_items.push(
-            text("Nenhuma roleta ainda. Crie uma abaixo!")
+            text("Nenhuma roleta ainda.")
                 .size(12)
                 .color(tema::cores().texto_fraco),
         );
@@ -344,7 +320,7 @@ pub fn modal_roletas<'a>(estado: &'a EstadoRoletas) -> Element<'a, RoletaMsg> {
             let eh_selecionada = estado.roleta_selecionada_id.as_deref() == Some(&r.id);
             let btn = button(
                 column![
-                    text(&r.nome).size(13).color(Color::WHITE),
+                    text(&r.nome).size(14),
                     text(format!(
                         "{} opções{}",
                         r.opcoes.len(),
@@ -360,41 +336,31 @@ pub fn modal_roletas<'a>(estado: &'a EstadoRoletas) -> Element<'a, RoletaMsg> {
             )
             .width(Length::Fill)
             .padding([8, 10])
-            .style(move |_t, _s| button::Style {
-                background: Some(if eh_selecionada {
-                    tema::cores().destaque.into()
-                } else {
-                    tema::cores().elevado.into()
-                }),
-                border: iced::Border {
-                    radius: 6.0.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
+            .style(tema::aba_solta(eh_selecionada))
             .on_press(RoletaMsg::Selecionar(r.id.clone()));
 
-            lista_items = lista_items.push(btn);
+            lista_items = lista_items.push(crate::ui::efeitos::com_marca(
+                "roletas",
+                eh_selecionada,
+                btn,
+            ));
         }
     }
 
-    let botao_nova = button(text("+ Nova roleta").size(13))
+    let botao_nova = button(text("Nova roleta").size(14).center())
         .width(Length::Fill)
         .padding([8, 12])
-        .style(|_t, _s| button::Style {
-            background: Some(tema::cores().borda.into()),
-            text_color: Color::WHITE,
-            border: iced::Border {
-                radius: 6.0.into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
+        .style(tema::botao_secundario)
         .on_press(RoletaMsg::NovaRoleta);
 
-    let coluna_esquerda = column![scrollable(lista_items).height(Length::Fill), botao_nova,]
-        .spacing(10)
-        .width(Length::Fixed(220.0));
+    let coluna_esquerda = column![
+        scrollable(lista_items)
+            .style(tema::rolagem)
+            .height(Length::Fill),
+        botao_nova,
+    ]
+    .spacing(10)
+    .width(Length::Fixed(220.0));
 
     // Coluna central: Palco com a Roleta gráfica e botão Girar
     let r_atual = estado.roleta_atual();
@@ -415,21 +381,9 @@ pub fn modal_roletas<'a>(estado: &'a EstadoRoletas) -> Element<'a, RoletaMsg> {
     let esta_girando = estado.animacao.is_some();
     let roleta_id_opt = r_atual.map(|r| r.id.clone());
 
-    let botao_girar = button(text(if esta_girando { "Girando..." } else { "Girar!" }).size(15))
+    let botao_girar = button(text(if esta_girando { "Girando…" } else { "Girar" }).size(15))
         .padding([10, 28])
-        .style(move |_t, _s| button::Style {
-            background: Some(if esta_girando {
-                tema::cores().borda.into()
-            } else {
-                tema::cores().sucesso_forte.into()
-            }),
-            text_color: Color::WHITE,
-            border: iced::Border {
-                radius: 8.0.into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        });
+        .style(tema::botao_sucesso);
 
     let botao_girar = if !esta_girando && let Some(id) = roleta_id_opt {
         botao_girar.on_press(RoletaMsg::Girar(id))
@@ -443,30 +397,21 @@ pub fn modal_roletas<'a>(estado: &'a EstadoRoletas) -> Element<'a, RoletaMsg> {
         .width(Length::Fixed(380.0));
 
     // Coluna direita: Editor de opções da roleta
-    let campo_nome = text_input(
-        "Nome da roleta (ex: Quem lava a louça)",
-        &estado.rascunho_nome,
-    )
-    .on_input(RoletaMsg::RascunhoNome)
-    .padding([8, 10])
-    .size(13);
+    let campo_nome = text_input("Quem lava a louça?", &estado.rascunho_nome)
+        .on_input(RoletaMsg::RascunhoNome)
+        .padding([9, 12])
+        .size(14)
+        .style(tema::campo);
 
-    let campo_opcoes = text_input("Opções separadas por linha...", &estado.rascunho_opcoes)
+    let campo_opcoes = text_input("pizza, sushi, burger", &estado.rascunho_opcoes)
         .on_input(RoletaMsg::RascunhoOpcoes)
-        .padding([8, 10])
-        .size(13);
+        .padding([9, 12])
+        .size(14)
+        .style(tema::campo);
 
     let botao_salvar = button(text("Salvar").size(13))
         .padding([8, 14])
-        .style(|_t, _s| button::Style {
-            background: Some(tema::cores().destaque.into()),
-            text_color: Color::WHITE,
-            border: iced::Border {
-                radius: 6.0.into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
+        .style(tema::botao_primario)
         .on_press(RoletaMsg::Salvar);
 
     let mut acoes_editor = row![botao_salvar].spacing(8);
@@ -475,24 +420,22 @@ pub fn modal_roletas<'a>(estado: &'a EstadoRoletas) -> Element<'a, RoletaMsg> {
         let id_del = r.id.clone();
         let botao_apagar = button(text("Apagar").size(13))
             .padding([8, 14])
-            .style(|_t, _s| button::Style {
-                background: Some(tema::cores().perigo.into()),
-                text_color: Color::WHITE,
-                border: iced::Border {
-                    radius: 6.0.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
+            .style(tema::botao_perigo)
             .on_press(RoletaMsg::Apagar(id_del));
         acoes_editor = acoes_editor.push(botao_apagar);
     }
 
     let mut coluna_direita = column![
-        text("Editar roleta").size(14).color(Color::WHITE),
+        text(if r_atual.is_some() {
+            "Editar roleta"
+        } else {
+            "Nova roleta"
+        })
+        .size(15)
+        .font(crate::negrito()),
         text("Nome").size(12).color(tema::cores().texto_medio),
         campo_nome,
-        text("Opções (uma por linha ou separadas por vírgula)")
+        text("Opções, separadas por vírgula")
             .size(12)
             .color(tema::cores().texto_medio),
         campo_opcoes,
@@ -502,7 +445,8 @@ pub fn modal_roletas<'a>(estado: &'a EstadoRoletas) -> Element<'a, RoletaMsg> {
     .width(Length::Fixed(260.0));
 
     if let Some(err) = &estado.erro {
-        coluna_direita = coluna_direita.push(text(err).size(12).color(tema::cores().perigo));
+        coluna_direita =
+            coluna_direita.push(text(err).size(12).color(tema::cores().perigo_texto()));
     }
 
     let corpo = row![
@@ -531,22 +475,7 @@ pub fn modal_roletas<'a>(estado: &'a EstadoRoletas) -> Element<'a, RoletaMsg> {
         .width(Length::Fixed(940.0))
         .height(Length::Fixed(560.0));
 
-    container(conteudo)
-        .style(|_t| container::Style {
-            background: Some(tema::cores().lateral.into()),
-            border: iced::Border {
-                color: tema::cores().borda,
-                width: 1.0,
-                radius: 12.0.into(),
-            },
-            shadow: iced::Shadow {
-                color: Color::from_rgba8(0, 0, 0, 0.6),
-                offset: iced::Vector::new(0.0, 8.0),
-                blur_radius: 24.0,
-            },
-            ..Default::default()
-        })
-        .into()
+    container(conteudo).style(tema::flutuante).into()
 }
 
 #[cfg(test)]
@@ -613,5 +542,16 @@ mod tests {
         assert!(!continua);
         assert!(estado.animacao.is_none());
         assert!(estado.resultado_recente.unwrap().contains("B"));
+    }
+}
+
+#[cfg(test)]
+mod tests_do_rotulo {
+    use super::*;
+
+    #[test]
+    fn opcao_com_acento_no_corte() {
+        assert_eq!(curto("Pão de açúcar"), "Pão de açúcar");
+        assert_eq!(curto("Hambúrguer é bom"), "Hambúrguer é…");
     }
 }

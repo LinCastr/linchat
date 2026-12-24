@@ -28,8 +28,8 @@ cargo build --release
 A primeira compilação baixa o libwebrtc (~100MB) e leva alguns minutos. Os
 binários saem em `v2/target/release/`, e estes dois precisam ficar juntos na mesma pasta:
 
-- `target/release/concord-proto`: o programa principal;
-- `target/release/concord-audio`: a captura de áudio. O motivo de ser um
+- `target/release/linchat-prototipo`: o programa principal;
+- `target/release/linchat-audio`: a captura de áudio. O motivo de ser um
   processo à parte está em "Por que dois binários", mais abaixo.
 
 ## Testar (o que só dá pra fazer numa sessão gráfica de verdade)
@@ -38,14 +38,14 @@ binários saem em `v2/target/release/`, e estes dois precisam ficar juntos na me
    no mpv) e veja como ele aparece:
 
    ```bash
-   ./target/release/concord-proto listar
+   ./target/release/linchat-prototipo listar
    ```
 
 2. **Transmita** pra uma sala de teste, usando parte do nome que apareceu no
    `listar`:
 
    ```bash
-   ./target/release/concord-proto transmitir --sala teste-v2 --app spotify
+   ./target/release/linchat-prototipo transmitir --sala teste-v2 --app spotify
    ```
 
    O diálogo do sistema (portal) pede a tela ou janela. No Hyprland é o
@@ -101,7 +101,7 @@ Se der problema, mande a saída inteira do terminal. Cada passo é registrado:
   Chromium usa, mas só o seu teste prova.
 
 Pra rodar o teste de interoperabilidade de novo, você precisa de:
-- um servidor v1 local (receita no `AGENTS.md`, seção "Testes");
+- um servidor v1 local;
 - um app tocando som;
 - opcionalmente, um X11 pra testar o vídeo.
 
@@ -117,7 +117,7 @@ PipeWire (`pw_init`, `pw_stream_new`...). Ele só preenche esses stubs via
 acabava chamando esses stubs ainda vazios: segfault no `pw_init` (visto com
 gdb).
 
-O `concord-audio` não linka o libwebrtc, então nele `pw_*` é a biblioteca de
+O `linchat-audio` não linka o libwebrtc, então nele `pw_*` é a biblioteca de
 verdade. Ele manda o som pro principal por um pipe, em blocos de 10ms.
 
 Bônus: se a captura de áudio cair, a chamada continua.

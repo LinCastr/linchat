@@ -1,11 +1,8 @@
 //! Interface de chat e anexo de imagens (C1).
 
-use ::image::ImageEncoder as _;
-use base64::Engine as _;
-use iced::widget::{Column, button, column, container, image, row, space, svg, text, text_input};
-use iced::{Alignment, Background, Border, Element, Length};
-use std::collections::HashMap;
-use std::path::Path;
+use crate::ui::fluido::button;
+use iced::widget::{column, container, row, space, svg, text};
+use iced::{Alignment, Element, Length};
 
 use crate::{Msg, destaque, fraco, icones, negrito, tema, texto_perigo};
 
@@ -42,154 +39,6 @@ pub fn tamanho_legivel(b: u64) -> String {
     } else {
         format!("{:.2} GB", x / (KB * KB * KB)).replace('.', ",")
     }
-}
-
-pub const MAX_CHAT_IMAGE_BYTES: usize = 5 * 1024 * 1024; // 5MB
-
-#[derive(Debug, Clone)]
-pub struct ImagemPendente {
-    pub nome: String,
-    pub mime: String,
-    pub bytes: Vec<u8>,
-    pub base64: String,
-    pub handle: image::Handle,
-}
-
-/// Detecta o tipo MIME da imagem por magic bytes ou extensão de arquivo.
-pub fn detecta_mime(bytes: &[u8], nome: &str) -> Option<&'static str> {
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        return Some("image/png");
-    }
-    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return Some("image/jpeg");
-    }
-    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return Some("image/gif");
-    }
-    if bytes.starts_with(b"RIFF") && bytes.len() >= 12 && &bytes[8..12] == b"WEBP" {
-        return Some("image/webp");
-    }
-
-    let ext = Path::new(nome)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase());
-
-    match ext.as_deref() {
-        Some("png") => Some("image/png"),
-        Some("jpg") | Some("jpeg") => Some("image/jpeg"),
-        Some("gif") => Some("image/gif"),
-        Some("webp") => Some("image/webp"),
-        _ => None,
-    }
-}
-
-/// Valida tamanho (5MB) e formato (png, jpeg, gif, webp) da imagem.
-pub fn valida_e_prepara_imagem(nome: String, bytes: Vec<u8>) -> Result<ImagemPendente, String> {
-    if bytes.len() > MAX_CHAT_IMAGE_BYTES {
-        return Err("Imagem maior que 5MB, escolha uma menor.".to_string());
-    }
-
-    let Some(mime) = detecta_mime(&bytes, &nome) else {
-        return Err("Dá pra mandar PNG, JPEG, GIF ou WEBP.".to_string());
-    };
-
-    let base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    let handle = image::Handle::from_bytes(bytes.clone());
-
-    Ok(ImagemPendente {
-        nome,
-        mime: mime.to_string(),
-        bytes,
-        base64,
-        handle,
-    })
-}
-
-/// Tenta capturar uma imagem da área de transferência (arboard com fallback para wl-paste).
-pub fn tenta_imagem_clipboard() -> Option<Result<ImagemPendente, String>> {
-    // 1. Tentar arboard
-    if let Ok(mut cb) = arboard::Clipboard::new()
-        && let Ok(img) = cb.get_image()
-    {
-        let mut png_bytes = Vec::new();
-        let encoder = ::image::codecs::png::PngEncoder::new(&mut png_bytes);
-        if encoder
-            .write_image(
-                &img.bytes,
-                img.width as u32,
-                img.height as u32,
-                ::image::ExtendedColorType::Rgba8,
-            )
-            .is_ok()
-        {
-            return Some(valida_e_prepara_imagem("clipboard.png".into(), png_bytes));
-        }
-    }
-
-    // 2. Fallback Wayland (wl-paste)
-    for mime in ["image/png", "image/jpeg", "image/webp"] {
-        if let Ok(saida) = std::process::Command::new("wl-paste")
-            .args(["-t", mime])
-            .output()
-            && saida.status.success()
-            && !saida.stdout.is_empty()
-        {
-            let ext = match mime {
-                "image/png" => "png",
-                "image/jpeg" => "jpg",
-                _ => "webp",
-            };
-            return Some(valida_e_prepara_imagem(
-                format!("clipboard.{ext}"),
-                saida.stdout,
-            ));
-        }
-    }
-
-    None
-}
-
-/// Barra visual de prévia da imagem anexada exibida logo acima do campo de envio.
-pub fn barra_previa_anexo<'a>(anexo: &'a ImagemPendente) -> Element<'a, Msg> {
-    let thumbnail = image(anexo.handle.clone())
-        .width(42)
-        .height(42)
-        .content_fit(iced::ContentFit::Cover);
-
-    let moldura_thumb = container(thumbnail)
-        .width(42)
-        .height(42)
-        .style(tema::moldura_video);
-
-    let tamanho_kb = (anexo.bytes.len() as f64 / 1024.0).round() as u64;
-    let info = column![
-        text(&anexo.nome).size(13).font(negrito()),
-        text(format!("{} KB · {}", tamanho_kb, anexo.mime))
-            .size(11)
-            .style(fraco),
-    ]
-    .spacing(2);
-
-    let botao_fechar = button(svg(icones::fechar()).width(14).height(14))
-        .padding([4, 6])
-        .style(tema::botao_secundario)
-        .on_press(Msg::CancelaImagemPendente);
-
-    let barra = row![
-        moldura_thumb,
-        info,
-        space().width(Length::Fill),
-        botao_fechar,
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center);
-
-    container(barra)
-        .padding([6, 12])
-        .width(Length::Fill)
-        .style(tema::painel_lateral)
-        .into()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,9 +79,11 @@ pub fn barra_edicao<'a>() -> Element<'a, Msg> {
         .into()
 }
 
-/// Trunca texto longo para cabeçalhos e citações curtas.
+/// Trunca texto longo para cabeçalhos e citações curtas, sem as marcas de
+/// formatação e com os spoilers cobertos.
 pub fn trunca_trecho(texto: &str, max_chars: usize) -> String {
-    let limpo = texto.replace('\n', " ").trim().to_string();
+    let limpo = crate::ui::marcacao::limpa(texto).replace('\n', " ");
+    let limpo = limpo.trim().to_string();
     if limpo.chars().count() > max_chars {
         let mut s: String = limpo.chars().take(max_chars).collect();
         s.push_str("...");
@@ -271,17 +122,81 @@ pub fn barra_resposta<'a>(resposta: &'a crate::sala::RespostaA) -> Element<'a, M
 }
 
 /// Renderização visual da citação de resposta acima do corpo da mensagem.
-pub fn citacao_resposta<'a>(resposta: &'a crate::sala::RespostaA) -> Element<'a, Msg> {
-    let trecho = trunca_trecho(&resposta.texto, 80);
-    let citacao = row![
-        text("↳").size(12).style(fraco),
-        text(&resposta.autor).size(12).font(negrito()),
-        text(format!(": {trecho}")).size(12).style(fraco),
-    ]
-    .spacing(4)
-    .align_y(Alignment::Center);
+pub fn citacao_resposta<'a>(
+    resposta: &'a crate::sala::RespostaA,
+    de: Option<&'a crate::avisos::Membro>,
+) -> Element<'a, Msg> {
+    let trecho = trunca_trecho(&resposta.texto, 160);
+    let linha = linha_com_gancho(
+        &resposta.autor,
+        de,
+        if trecho.is_empty() {
+            "Anexo".to_string()
+        } else {
+            trecho
+        },
+        None,
+    );
+    if resposta.id.is_empty() {
+        return linha;
+    }
+    button(linha)
+        .padding(0)
+        .style(tema::botao_transparente)
+        .on_press(Msg::Historico(super::historico::HistoricoMsg::VaiAte(
+            resposta.id.clone(),
+        )))
+        .into()
+}
 
-    container(citacao).into()
+/// Small line over a message (who it answers, who used the command), tied to
+/// the picture below by a hook.
+pub fn linha_com_gancho<'a>(
+    nome: &'a str,
+    de: Option<&'a crate::avisos::Membro>,
+    diz: String,
+    comando: Option<&'a str>,
+) -> Element<'a, Msg> {
+    let c = tema::cores();
+    // The hook leaves the middle of the picture below and points at the quote.
+    row![
+        space().width(14),
+        container(
+            svg(icones::gancho())
+                .width(34)
+                .height(14)
+                .style(tema::icone_cor(c.forte))
+        )
+        .padding(iced::Padding::ZERO.top(8)),
+        super::avatar::avatar_com(
+            de.and_then(|m| m.avatar.as_deref()),
+            de.map_or(nome, |m| m.uid.as_str()),
+            nome,
+            16.0,
+            None,
+            c.fundo,
+            None,
+            false,
+        ),
+        text(nome).size(14).font(tema::media()).color(c.texto_medio),
+        crate::ui::uma_linha::uma_linha(diz)
+            .size(14)
+            .color(c.texto_medio),
+    ]
+    .extend(comando.map(|cmd| {
+        container(text(cmd).size(14).color(tema::cor_mencao()))
+            .padding([0, 3])
+            .style(|_| container::Style {
+                background: Some(tema::fundo_mencao(false).into()),
+                border: iced::border::rounded(3),
+                ..Default::default()
+            })
+            .into()
+    }))
+    .height(22)
+    .spacing(4)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 pub const EMOJIS_PERMITIDOS: &[&str] = &[
@@ -361,40 +276,6 @@ pub fn seletor_rapido_emoji<'a>(id: &'a str) -> Element<'a, Msg> {
     caixa.into()
 }
 
-/// Barra de mensagem fixada exibida no topo do histórico de chat.
-pub fn barra_fixada<'a>(fixada: &'a crate::sala::MensagemFixada) -> Element<'a, Msg> {
-    let trecho = trunca_trecho(&fixada.texto, 80);
-    let rotulo = if trecho.is_empty() {
-        format!("{}: [mídia]", fixada.autor)
-    } else {
-        format!("{}: \"{}\"", fixada.autor, trecho)
-    };
-
-    let conteudo = row![
-        svg(icones::pin()).width(14).height(14),
-        column![
-            text(format!("Fixado por {}", fixada.fixado_por))
-                .size(11)
-                .style(fraco),
-            text(rotulo).size(13).font(negrito()),
-        ]
-        .spacing(1),
-        space().width(Length::Fill),
-        button(svg(icones::fechar()).width(14).height(14))
-            .padding([4, 6])
-            .style(tema::botao_secundario)
-            .on_press(Msg::DesafixaChat),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-
-    container(conteudo)
-        .padding([6, 12])
-        .width(Length::Fill)
-        .style(tema::painel_lateral)
-        .into()
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SegmentoTexto<'a> {
     Texto(&'a str),
@@ -406,10 +287,10 @@ pub fn separa_links<'a>(texto: &'a str) -> Vec<SegmentoTexto<'a>> {
     let mut segmentos = Vec::new();
     let mut restante = texto;
 
-    while let Some(idx) = restante
-        .find("http://")
-        .or_else(|| restante.find("https://"))
-        .or_else(|| restante.find("www."))
+    while let Some(idx) = ["http://", "https://", "www."]
+        .iter()
+        .filter_map(|p| restante.find(p))
+        .min()
     {
         if idx > 0 {
             segmentos.push(SegmentoTexto::Texto(&restante[..idx]));
@@ -501,41 +382,37 @@ pub fn separa_blocos_codigo<'a>(texto: &'a str) -> Vec<TrechoMensagem<'a>> {
     trechos
 }
 
-/// Renderiza um bloco de código monoespaçado com cabeçalho e botão de cópia.
-pub fn renderiza_bloco_codigo<'a>(linguagem: &'a str, codigo: &'a str) -> Element<'a, Msg> {
-    let topo = row![
-        text(linguagem).size(11).style(fraco),
-        space().width(Length::Fill),
-        button(
-            row![
-                svg(icones::copiar()).width(12).height(12),
-                text("Copiar").size(11),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center)
-        )
-        .padding([2, 6])
-        .style(tema::botao_secundario)
-        .on_press(Msg::CopiaTexto(codigo.to_string())),
-    ]
-    .align_y(Alignment::Center);
-
-    let corpo_codigo = text(codigo).font(iced::Font::MONOSPACE).size(13);
-
-    let caixa = column![
-        topo,
-        container(corpo_codigo)
-            .padding([8, 10])
-            .width(Length::Fill)
-            .style(tema::painel_lateral)
-    ]
-    .spacing(4);
-
-    container(caixa)
-        .padding([6, 8])
-        .width(Length::Fill)
-        .style(tema::painel_lateral)
-        .into()
+/// A block of code: `texto` is what the person reads and selects, `codigo`
+/// what the button copies.
+pub fn renderiza_bloco_codigo<'a>(
+    linguagem: &'a str,
+    codigo: &str,
+    texto: Element<'a, Msg>,
+) -> Element<'a, Msg> {
+    let mut linhas = column![].spacing(6);
+    if !linguagem.is_empty() {
+        linhas = linhas.push(text(linguagem).size(11).style(fraco));
+    }
+    let copiar = button(crate::ui::efeitos::ico(
+        icones::copiar(),
+        14.0,
+        tema::cores().texto_fraco,
+    ))
+    .padding(4)
+    .style(tema::botao_transparente)
+    .on_press(Msg::CopiaTexto(codigo.to_string()));
+    container(
+        row![
+            linhas.push(texto).width(Length::Fill),
+            crate::ui::efeitos::com_dica(copiar, "Copiar", iced::widget::tooltip::Position::Top),
+        ]
+        .spacing(8),
+    )
+    .padding([8, 10])
+    .width(Length::Fill)
+    .max_width(720)
+    .style(tema::painel_lateral)
+    .into()
 }
 
 /// Texto da mensagem: links clicáveis no meio do texto (quebrando a linha
@@ -594,13 +471,13 @@ pub fn texto_digitando(nomes: &[&str]) -> Option<String> {
 
 /// Barra visual informativa exibida quando alguém está digitando.
 pub fn barra_digitando<'a>(texto: impl iced::widget::text::IntoFragment<'a>) -> Element<'a, Msg> {
-    text(texto).size(12).style(fraco).into()
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CandidatoMencao {
-    pub nome: String,
-    pub arroba: Option<String>,
+    row![
+        super::fluido::pontinhos(6.0, tema::cores().texto_medio),
+        text(texto).size(13).style(fraco),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 /// Extrai o prefixo de menção ativa no final do texto do rascunho.
@@ -624,13 +501,13 @@ pub fn detecta_mencao_rascunho(rascunho: &str) -> Option<&str> {
 ///
 /// Os candidatos são os membros da conversa (não só quem está na chamada:
 /// dá para citar quem está offline), menos a própria pessoa.
-pub fn filtra_candidatos_mencao(
+pub fn filtra_candidatos_mencao<'a>(
     prefixo: &str,
-    membros: &[crate::avisos::Membro],
+    membros: &'a [crate::avisos::Membro],
     meu_usuario: Option<&str>,
-) -> Vec<CandidatoMencao> {
+) -> Vec<&'a crate::avisos::Membro> {
     let p_lower = prefixo.to_lowercase();
-    let mut candidatos: Vec<CandidatoMencao> = membros
+    let mut candidatos: Vec<&crate::avisos::Membro> = membros
         .iter()
         .filter(|m| !m.removida && m.usuario.as_deref() != meu_usuario)
         .filter(|m| {
@@ -641,44 +518,16 @@ pub fn filtra_candidatos_mencao(
                     .to_lowercase()
                     .contains(&p_lower)
         })
-        .map(|m| CandidatoMencao {
-            nome: m.name.clone(),
-            arroba: m.usuario.clone(),
-        })
         .collect();
 
     candidatos.sort_by(|a, b| {
-        let a_starts = a.nome.to_lowercase().starts_with(&p_lower);
-        let b_starts = b.nome.to_lowercase().starts_with(&p_lower);
-        b_starts.cmp(&a_starts).then_with(|| a.nome.cmp(&b.nome))
+        let a_starts = a.name.to_lowercase().starts_with(&p_lower);
+        let b_starts = b.name.to_lowercase().starts_with(&p_lower);
+        b_starts.cmp(&a_starts).then_with(|| a.name.cmp(&b.name))
     });
 
-    candidatos.truncate(6);
+    candidatos.truncate(8);
     candidatos
-}
-
-/// Renderiza o menu de sugestões de autocompletar menção acima do campo de envio.
-pub fn menu_autocompletar_mencao<'a>(candidatos: &[CandidatoMencao]) -> Element<'a, Msg> {
-    let mut itens = row![].spacing(6).align_y(Alignment::Center);
-    itens = itens.push(text("@ Mencionar:").size(12).style(fraco));
-
-    for c in candidatos {
-        let rotulo = if let Some(arr) = c.arroba.as_ref().filter(|a| **a != c.nome) {
-            format!("@{} (@{})", c.nome, arr)
-        } else {
-            format!("@{}", c.nome)
-        };
-        let btn = button(text(rotulo).size(12))
-            .padding([3, 8])
-            .style(tema::botao_secundario)
-            .on_press(Msg::CompletaMencao(c.nome.clone()));
-        itens = itens.push(btn);
-    }
-
-    container(itens)
-        .padding([4, 8])
-        .style(tema::painel_lateral)
-        .into()
 }
 
 /// Verifica se o usuário local foi mencionado na mensagem.
@@ -704,7 +553,7 @@ pub fn citou_voce(
 }
 
 /// O texto cita `@alvo` como palavra inteira, sem distinguir maiúsculas?
-/// (`@val` não cita quem se chama `val47`.)
+/// (`@ana` não cita quem se chama `ana47`.)
 pub fn texto_menciona(texto: &str, alvo: &str) -> bool {
     if alvo.is_empty() {
         return false;
@@ -738,7 +587,9 @@ pub fn prepara_notificacao_chat(
     let titulo = match tipo {
         TipoNotificacaoChat::Mencao => format!("{autor} mencionou você"),
         TipoNotificacaoChat::Sussurro => format!("{autor} sussurrou para você"),
-        TipoNotificacaoChat::Mensagem => format!("{autor} em #{sala}"),
+        // A direct conversation comes without a name: the author says it all.
+        TipoNotificacaoChat::Mensagem if sala.is_empty() => autor.to_string(),
+        TipoNotificacaoChat::Mensagem => format!("{autor} ({sala})"),
     };
     let trecho = trunca_trecho(texto, 100);
     let corpo = if !trecho.is_empty() {
@@ -753,33 +604,6 @@ pub fn prepara_notificacao_chat(
         "Nova mensagem".to_string()
     };
     (titulo, corpo)
-}
-
-/// Dispara notificação desktop no sistema operacional via notify-send em thread separada.
-pub fn dispara_notificacao_desktop(titulo: &str, corpo: &str, urgencia: &str) {
-    let titulo = titulo.to_string();
-    let corpo = corpo.to_string();
-    let urgencia = urgencia.to_string();
-    std::thread::spawn(move || {
-        let _ = std::process::Command::new("notify-send")
-            .args(["-a", "Lincast Chat", "-u", &urgencia, &titulo, &corpo])
-            .output();
-    });
-}
-
-/// Compatibilidade com chamadas diretas de menção.
-#[allow(dead_code)]
-pub fn notifica_mencao(autor: &str, texto: &str) {
-    let (titulo, corpo) = prepara_notificacao_chat(
-        TipoNotificacaoChat::Mencao,
-        "",
-        autor,
-        texto,
-        false,
-        false,
-        false,
-    );
-    dispara_notificacao_desktop(&titulo, &corpo, "normal");
 }
 
 /// Valida se a URL é HTTPS e aponta para o domínio do Giphy (mesma regra do servidor e v1).
@@ -882,64 +706,69 @@ pub fn menu_sussurro<'a>(
     pessoas: &'a [crate::sala::Pessoa],
     alvos: &'a [AlvoSussurro],
 ) -> Element<'a, Msg> {
-    let outros: Vec<&crate::sala::Pessoa> = pessoas.iter().filter(|p| !p.eu).collect();
-    let mut conteudo = column![].spacing(6);
-
-    let topo = row![
-        text(if outros.is_empty() {
-            "Ninguém mais na sala para sussurrar"
-        } else {
-            "Sussurrar para (marque quem vai ler):"
-        })
-        .size(12)
-        .style(fraco),
-        space().width(Length::Fill),
-        button(svg(icones::fechar()).width(14).height(14))
-            .style(tema::botao_secundario)
-            .padding([2, 6])
-            .on_press(Msg::AlternaMenuSussurro),
+    let c = tema::cores();
+    let mut lista = column![
+        container(text("Sussurrar para").size(13).font(negrito()).style(fraco)).padding([4, 10])
     ]
-    .align_y(Alignment::Center);
-
-    conteudo = conteudo.push(topo);
-
-    if !outros.is_empty() {
-        let mut lista_pessoas = row![].spacing(6).align_y(Alignment::Center);
-        for p in outros {
-            let marcado = alvos.iter().any(|a| a.mesma_pessoa(p));
-            let rotulo = if marcado {
-                format!("✓ {}", p.nome)
-            } else {
-                p.nome.clone()
-            };
-            let btn = button(text(rotulo).size(12))
-                .style(if marcado {
-                    tema::botao_primario
-                } else {
-                    tema::botao_secundario
-                })
-                .padding([4, 8])
-                .on_press(Msg::AlternaAlvoSussurro {
-                    uid: p.uid.clone(),
-                    nome: p.nome.clone(),
-                });
-            lista_pessoas = lista_pessoas.push(btn);
-        }
-        conteudo = conteudo.push(lista_pessoas);
+    .spacing(2);
+    let mut vazio = true;
+    for p in pessoas.iter().filter(|p| !p.eu) {
+        vazio = false;
+        let marcado = alvos.iter().any(|a| a.mesma_pessoa(p));
+        let marca: Element<'a, Msg> = if marcado {
+            crate::ui::efeitos::ico(crate::icones::check(), 18.0, c.destaque)
+        } else {
+            space().width(18).into()
+        };
+        lista = lista.push(
+            button(
+                row![
+                    crate::ui::avatar::avatar(
+                        p.avatar.as_deref(),
+                        p.uid.as_deref().unwrap_or(&p.nome),
+                        &p.nome,
+                        28.0,
+                        None,
+                        c.elevado,
+                    ),
+                    text(&p.nome).size(14).width(Length::Fill),
+                    marca,
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([6, 10])
+            .style(tema::item_de_lista)
+            .on_press(Msg::AlternaAlvoSussurro {
+                uid: p.uid.clone(),
+                nome: p.nome.clone(),
+            }),
+        );
     }
-
+    if vazio {
+        lista = lista.push(
+            container(
+                text("Ninguém mais com a conversa aberta.")
+                    .size(13)
+                    .style(fraco),
+            )
+            .padding([6, 10]),
+        );
+    }
     if !alvos.is_empty() {
-        let limpar = button(text("Voltar a falar com a sala toda").size(12))
-            .style(tema::botao_secundario)
-            .padding([3, 8])
-            .on_press(Msg::LimpaSussurro);
-        conteudo = conteudo.push(limpar);
+        lista = lista.push(
+            button(text("Falar com todos").size(14))
+                .width(Length::Fill)
+                .padding([8, 10])
+                .style(tema::item_de_lista)
+                .on_press(Msg::LimpaSussurro),
+        );
     }
-
-    container(conteudo)
-        .padding([6, 12])
-        .width(Length::Fill)
-        .style(tema::painel_lateral)
+    container(lista)
+        .padding(8)
+        .width(260)
+        .style(tema::flutuante)
         .into()
 }
 
@@ -953,38 +782,17 @@ pub fn marca_sussurro<'a>(para: &'a [String], eh_minha: bool) -> Element<'a, Msg
     text(rotulo).size(12).style(destaque).into()
 }
 
-/// Barra de busca no chat (`chatSearchBar`).
-pub fn barra_busca_chat<'a>(termo: &'a str, encontradas: usize, total: usize) -> Element<'a, Msg> {
-    let texto_contador = if termo.trim().is_empty() {
-        format!("{total} carregadas")
-    } else if encontradas > 0 {
-        format!("{encontradas} de {total}")
-    } else {
-        "nada encontrado".to_string()
-    };
+/// The server cuts a message after this, counting like JavaScript.
+pub const MAX_LETRAS: i32 = 2000;
 
-    let campo = text_input("Buscar nas mensagens carregadas...", termo)
-        .on_input(Msg::BuscaChatInput)
-        .padding([6, 10])
-        .size(13)
-        .style(tema::campo);
+pub fn letras_que_restam(rascunho: &str) -> i32 {
+    MAX_LETRAS - rascunho.trim().encode_utf16().count() as i32
+}
 
-    let linha = row![
-        crate::ui::efeitos::ico(crate::icones::busca(), 14.0, tema::cores().texto_fraco),
-        campo,
-        text(texto_contador).size(11).style(fraco),
-        button(svg(icones::fechar()).width(14).height(14))
-            .style(tema::botao_secundario)
-            .padding([3, 6])
-            .on_press(Msg::FechaBuscaChat),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-
-    container(linha)
-        .padding([6, 12])
-        .width(Length::Fill)
-        .style(tema::painel_lateral)
+/// A message the server has not confirmed yet: gray, where it will be.
+pub fn mensagem_enviando(texto: &str) -> Element<'_, Msg> {
+    container(text(texto).size(16).style(fraco))
+        .padding(iced::Padding::ZERO.left(72).right(16).top(2).bottom(2))
         .into()
 }
 
@@ -996,7 +804,7 @@ pub fn divisor_nao_lidas<'a>() -> Element<'a, Msg> {
     let linha_dir = container(space().height(1))
         .width(Length::Fill)
         .style(tema::linha_divisor_nao_lidas);
-    let etiqueta = text("NOVAS MENSAGENS")
+    let etiqueta = text("Novas mensagens")
         .size(10)
         .font(negrito())
         .style(texto_perigo);
@@ -1028,94 +836,11 @@ pub fn pilula_nao_lidas<'a>(quantidade: usize) -> Element<'a, Msg> {
         .into()
 }
 
-/// Filtra mensagens que casam com o termo de busca (no texto ou autor).
-pub fn filtra_mensagens<'a>(
-    mensagens: &'a [crate::sala::Mensagem],
-    termo: &str,
-) -> Vec<&'a crate::sala::Mensagem> {
-    let limpo = termo.trim().to_lowercase();
-    if limpo.is_empty() {
-        return mensagens.iter().collect();
-    }
-    mensagens
-        .iter()
-        .filter(|m| {
-            m.texto.to_lowercase().contains(&limpo) || m.autor.to_lowercase().contains(&limpo)
-        })
-        .collect()
-}
-
 /// Chave de identidade usada para registro de voto em enquete (UID se existir, nome caso contrário).
 pub fn minha_chave_voto(meu_nome: &str, meu_uid: Option<&str>) -> String {
     meu_uid
         .map(String::from)
         .unwrap_or_else(|| format!("nome:{meu_nome}"))
-}
-
-/// Renderiza o quadro interativo de enquete (`.enquete`) com opções de votação.
-pub fn renderiza_enquete<'a>(
-    id: &str,
-    enquete: &'a crate::sala::Enquete,
-    votos: &HashMap<String, usize>,
-    minha_chave: &str,
-) -> Element<'a, Msg> {
-    let mut opcoes_col = column![].spacing(6);
-
-    let total_votos = votos.len();
-    let meu_voto = votos.get(minha_chave).copied();
-
-    for (i, texto_opcao) in enquete.opcoes.iter().enumerate() {
-        let contagem = votos.values().filter(|&&v| v == i).count();
-        let porcentagem = (contagem * 100).checked_div(total_votos).unwrap_or(0);
-        let votada = meu_voto == Some(i);
-
-        let texto_rotulo = text(texto_opcao).size(13);
-        let texto_stats = if total_votos > 0 {
-            format!("{contagem} · {porcentagem}%")
-        } else {
-            String::new()
-        };
-
-        let linha_opcao = row![
-            texto_rotulo,
-            space().width(Length::Fill),
-            text(texto_stats).size(12).style(fraco),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-
-        let botao = button(linha_opcao)
-            .style(tema::opcao_enquete(votada))
-            .padding([8, 12])
-            .width(Length::Fill)
-            .on_press(Msg::VotaEnquete {
-                id: id.to_string(),
-                opcao: i,
-            });
-
-        opcoes_col = opcoes_col.push(botao);
-    }
-
-    let texto_rodape = if total_votos == 0 {
-        "Ninguém votou ainda".to_string()
-    } else if total_votos == 1 {
-        "1 voto — clique de novo para retirar o seu".to_string()
-    } else {
-        format!("{total_votos} votos — clique de novo para retirar o seu")
-    };
-
-    let caixa = column![
-        text(enquete.pergunta.clone()).size(14).font(negrito()),
-        opcoes_col,
-        text(texto_rodape).size(11).style(fraco),
-    ]
-    .spacing(8);
-
-    container(caixa)
-        .padding(10)
-        .width(Length::Fill)
-        .style(tema::painel_lateral)
-        .into()
 }
 
 /// Resultado da interpretação de comandos do chat (/rolar, /sortear, /enquete, /wordle).
@@ -1125,6 +850,8 @@ pub enum ComandoChatResultado {
     CriarEnquete(crate::sala::Enquete),
     /// `/wordle`: abre o jogo do dia (e garante a mensagem na conversa).
     AbreWordle,
+    /// `/xadrez`: the window that starts a game of chess.
+    AbreXadrez,
     /// [DEV] Sorteia uma nova palavra para o Wordle de hoje para todos os jogadores.
     WordleTrocaPalavra,
     Erro(String),
@@ -1164,6 +891,12 @@ pub fn filtra_comandos_chat(filtro: &str, eh_dev: bool, eh_grupo: bool) -> Vec<S
 
     todos.extend([
         SugestaoComando {
+            nome: "/xadrez",
+            sintaxe: "/xadrez",
+            descricao: "Joga xadrez com alguém ou contra o computador",
+            preenche: "/xadrez",
+        },
+        SugestaoComando {
             nome: "/rolar",
             sintaxe: "/rolar 2d20",
             descricao: "Rola dados de RPG (ex: 2d6, 1d20)",
@@ -1198,82 +931,6 @@ pub fn filtra_comandos_chat(filtro: &str, eh_dev: bool, eh_grupo: bool) -> Vec<S
         .collect()
 }
 
-/// Menu flutuante que exibe os comandos ao digitar `/` no chat.
-pub fn menu_comandos_chat<'a>(comandos: &[SugestaoComando]) -> Element<'a, Msg> {
-    let c = tema::cores();
-    let mut lista = Column::new().spacing(3);
-
-    for cmd in comandos {
-        let icone = match cmd.nome {
-            "/wordle" => icones::controle(),
-            "/rolar" => icones::dados(),
-            "/sortear" => icones::roda(),
-            "/enquete" => icones::grafico(),
-            _ => icones::lapis(),
-        };
-
-        let btn = button(
-            row![
-                svg(icone)
-                    .width(16)
-                    .height(16)
-                    .style(tema::icone_cor(c.destaque)),
-                column![
-                    row![
-                        text(cmd.nome).size(13).font(negrito()),
-                        space().width(6),
-                        text(cmd.sintaxe).size(12).style(fraco),
-                    ]
-                    .align_y(Alignment::Center),
-                    text(cmd.descricao).size(11).style(fraco),
-                ]
-                .spacing(2)
-                .width(Length::Fill),
-                text("Comando").size(11).style(fraco),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .padding([6, 10])
-        .style(tema::item_de_lista)
-        .on_press(Msg::AplicaComandoChat(cmd.preenche.to_string()));
-
-        lista = lista.push(btn);
-    }
-
-    container(
-        column![
-            row![
-                svg(icones::ajustes())
-                    .width(13)
-                    .height(13)
-                    .style(tema::icone_cor(c.texto_fraco)),
-                text("COMANDOS DISPONÍVEIS")
-                    .size(10)
-                    .font(negrito())
-                    .style(fraco),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-            lista,
-        ]
-        .spacing(6)
-        .padding(8),
-    )
-    .width(Length::Fill)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(c.elevado)),
-        border: Border {
-            color: c.borda,
-            width: 1.0,
-            radius: tema::RAIO_GRANDE.into(),
-        },
-        ..Default::default()
-    })
-    .into()
-}
-
 /// Analisa e processa comandos com prefixo `/` digitados no chat.
 pub fn processa_comando_chat(entrada: &str) -> Option<ComandoChatResultado> {
     let limpo = entrada.trim();
@@ -1286,6 +943,7 @@ pub fn processa_comando_chat(entrada: &str) -> Option<ComandoChatResultado> {
     };
     match cmd.as_str() {
         "/wordle" => Some(ComandoChatResultado::AbreWordle),
+        "/xadrez" => Some(ComandoChatResultado::AbreXadrez),
         "/wordle-trocar" | "/wordle-novo" | "/wordle-reset" => {
             Some(ComandoChatResultado::WordleTrocaPalavra)
         }
@@ -1394,7 +1052,11 @@ pub fn executa_comando_enquete(resto: &str) -> ComandoChatResultado {
             "Precisa de uma pergunta e pelo menos duas opções.".into(),
         );
     }
-    ComandoChatResultado::CriarEnquete(crate::sala::Enquete { pergunta, opcoes })
+    ComandoChatResultado::CriarEnquete(crate::sala::Enquete::nova(
+        pergunta,
+        opcoes,
+        crate::ui::enquete::HORAS_PADRAO,
+    ))
 }
 
 #[cfg(test)]
@@ -1409,7 +1071,7 @@ mod tests {
 
     #[test]
     fn caminho_livre_nao_sobrescreve() {
-        let dir = std::env::temp_dir().join(format!("lincast-teste-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("linchat-teste-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p1 = caminho_livre(&dir, "relatorio.zip");
         assert_eq!(p1, dir.join("relatorio.zip"));
@@ -1422,35 +1084,6 @@ mod tests {
     }
 
     use super::*;
-
-    #[test]
-    fn validacao_de_mimes_e_tamanho() {
-        // PNG válido por magic bytes
-        let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00];
-        let res = valida_e_prepara_imagem("foto.png".into(), png_bytes);
-        assert!(res.is_ok());
-        let anexo = res.unwrap();
-        assert_eq!(anexo.mime, "image/png");
-
-        // JPEG válido por magic bytes
-        let jpeg_bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00];
-        let res = valida_e_prepara_imagem("foto.jpg".into(), jpeg_bytes);
-        assert!(res.is_ok());
-        assert_eq!(res.unwrap().mime, "image/jpeg");
-
-        // Arquivo maior que 5MB deve ser recusado
-        let mut grande = vec![0u8; MAX_CHAT_IMAGE_BYTES + 10];
-        grande[0..8].copy_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
-        let res = valida_e_prepara_imagem("grande.png".into(), grande);
-        assert!(res.is_err());
-        assert_eq!(res.unwrap_err(), "Imagem maior que 5MB, escolha uma menor.");
-
-        // Formato não permitido (ex: arquivo de texto)
-        let txt_bytes = b"Hello world".to_vec();
-        let res = valida_e_prepara_imagem("texto.txt".into(), txt_bytes);
-        assert!(res.is_err());
-        assert_eq!(res.unwrap_err(), "Dá pra mandar PNG, JPEG, GIF ou WEBP.");
-    }
 
     #[test]
     fn autoria_de_mensagem() {
@@ -1499,20 +1132,6 @@ mod tests {
         assert!(EMOJIS_PERMITIDOS.contains(&"❤️"));
         assert!(EMOJIS_PERMITIDOS.contains(&"🔥"));
         assert!(!EMOJIS_PERMITIDOS.contains(&"xyz"));
-    }
-
-    #[test]
-    fn mensagem_fixada_trecho() {
-        let fixada = crate::sala::MensagemFixada {
-            id: "msg-1".into(),
-            autor: "Val".into(),
-            texto: "Mensagem importante do canal".into(),
-            fixado_por: "Moderador".into(),
-            ts: 12345678,
-        };
-        assert_eq!(fixada.autor, "Val");
-        assert_eq!(fixada.fixado_por, "Moderador");
-        assert_eq!(trunca_trecho(&fixada.texto, 10), "Mensagem i...");
     }
 
     #[test]
@@ -1598,8 +1217,8 @@ mod tests {
     fn mencao_por_nome_ou_usuario_com_palavra_inteira() {
         assert!(texto_menciona("oi @Ttiag, tudo?", "ttiag"));
         assert!(texto_menciona("@ttiag", "Ttiag"));
-        assert!(texto_menciona("valeu @Val Gabriel!", "Val Gabriel"));
-        assert!(!texto_menciona("oi @val47", "val"));
+        assert!(texto_menciona("valeu @Ana Clara!", "Ana Clara"));
+        assert!(!texto_menciona("oi @ana47", "ana"));
         assert!(!texto_menciona("email a@ttiag.com", "ttiag"));
         assert!(!texto_menciona("sem arroba ttiag", "ttiag"));
         assert!(!texto_menciona("@", ""));
@@ -1616,6 +1235,8 @@ mod tests {
             nome: nome.into(),
             uid: uid.map(String::from),
             eu: false,
+            no_wordle: false,
+            no_xadrez: false,
             espectador: false,
             mudo: false,
             surdo: false,
@@ -1699,68 +1320,6 @@ mod tests {
     }
 
     #[test]
-    fn filtragem_busca_chat() {
-        let msg1 = crate::sala::Mensagem {
-            id: "m1".into(),
-            autor: "Alice".into(),
-            uid: None,
-            texto: "Olá mundo do Rust".into(),
-            ts: 1000,
-            editada_em: None,
-            imagem: None,
-            gif: None,
-            resposta_a: None,
-            reacoes: HashMap::new(),
-            mencoes: Vec::new(),
-            mencoes_uids: Vec::new(),
-            sussurro: false,
-            sussurro_para: Vec::new(),
-            enquete: None,
-            votos: HashMap::new(),
-            sistema: None,
-            extra: Default::default(),
-        };
-        let msg2 = crate::sala::Mensagem {
-            id: "m2".into(),
-            autor: "Bob".into(),
-            uid: None,
-            texto: "Bom dia pessoal".into(),
-            ts: 2000,
-            editada_em: None,
-            imagem: None,
-            gif: None,
-            resposta_a: None,
-            reacoes: HashMap::new(),
-            mencoes: Vec::new(),
-            mencoes_uids: Vec::new(),
-            sussurro: false,
-            sussurro_para: Vec::new(),
-            enquete: None,
-            votos: HashMap::new(),
-            sistema: None,
-            extra: Default::default(),
-        };
-        let lista = vec![msg1, msg2];
-
-        // Busca vazia retorna tudo
-        assert_eq!(filtra_mensagens(&lista, "").len(), 2);
-        assert_eq!(filtra_mensagens(&lista, "   ").len(), 2);
-
-        // Busca por texto (case-insensitive)
-        let res_rust = filtra_mensagens(&lista, "rust");
-        assert_eq!(res_rust.len(), 1);
-        assert_eq!(res_rust[0].id, "m1");
-
-        // Busca por autor
-        let res_bob = filtra_mensagens(&lista, "bob");
-        assert_eq!(res_bob.len(), 1);
-        assert_eq!(res_bob[0].id, "m2");
-
-        // Sem resultado
-        assert_eq!(filtra_mensagens(&lista, "inexistente").len(), 0);
-    }
-
-    #[test]
     fn comandos_rolar_e_sortear_e_enquete() {
         // /rolar
         let r1 = processa_comando_chat("/rolar 2d6");
@@ -1829,7 +1388,7 @@ mod tests {
             true,
             false,
         );
-        assert_eq!(t3, "Dave em #devs");
+        assert_eq!(t3, "Dave (devs)");
         assert_eq!(c3, "GIF");
 
         // Mensagem de sala com Enquete
@@ -1842,7 +1401,7 @@ mod tests {
             false,
             true,
         );
-        assert_eq!(t4, "Eve em #jogos");
+        assert_eq!(t4, "Eve (jogos)");
         assert_eq!(c4, "Enquete");
     }
 }

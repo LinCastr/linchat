@@ -1,12 +1,11 @@
-//! Janela "Selecionar amigos" (C6): criar grupo ou adicionar pessoas a um.
+//! Janela "Adicionar às DMs": criar grupo ou adicionar pessoas a um.
 
-use iced::widget::{
-    Column, button, checkbox, column, container, row, scrollable, space, text, text_input,
-};
-use iced::{Alignment, Background, Border, Color, Element, Length};
+use iced::Element;
+use iced::widget::{Column, text};
 
 use crate::api::CartaoPerfil;
-use crate::{Msg, fraco, negrito, tema, texto_perigo, ui};
+use crate::ui::escolha;
+use crate::{Msg, tema, texto_perigo, ui};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModoGrupo {
@@ -68,130 +67,65 @@ pub fn modal<'a>(
     est: &'a EstadoModalGrupo,
     candidatos: &[&'a CartaoPerfil],
     carregando: bool,
+    app: iced::Size,
 ) -> Element<'a, Msg> {
-    let c = tema::cores();
-    let titulo = match est.modo {
-        ModoGrupo::Criar => "Selecionar amigos",
-        ModoGrupo::Adicionar(_) => "Adicionar pessoas",
-    };
     let n = est.marcados.len();
-    let rotulo_ok = match (&est.modo, n) {
-        (ModoGrupo::Criar, 0) => "Criar grupo".to_string(),
-        (ModoGrupo::Criar, n) => format!("Criar grupo ({n})"),
-        (ModoGrupo::Adicionar(_), 0) => "Adicionar".to_string(),
-        (ModoGrupo::Adicionar(_), n) => format!("Adicionar ({n})"),
+    let rotulo = match &est.modo {
+        ModoGrupo::Criar => "Criar mensagem de grupo".to_string(),
+        ModoGrupo::Adicionar(_) if n > 1 => format!("Adicionar {n} pessoas"),
+        ModoGrupo::Adicionar(_) => "Adicionar ao grupo".to_string(),
     };
-    let mut lista = Column::new().spacing(2);
-    if candidatos.is_empty() {
-        lista = lista.push(
-            container(
-                text(if carregando {
-                    "Carregando amigos…"
-                } else if est.busca.trim().is_empty() {
-                    "Nenhum amigo para escolher."
-                } else {
-                    "Nenhum amigo com esse nome."
-                })
-                .size(13)
-                .style(fraco),
-            )
-            .padding([12, 8]),
-        );
-    }
-    for a in candidatos {
-        let marcado = est.marcados.contains(&a.uid);
-        let uid = a.uid.clone();
-        lista = lista.push(
-            button(
-                row![
-                    ui::avatar::avatar(
-                        a.avatar.as_deref(),
-                        &a.uid,
-                        &a.name,
-                        32.0,
-                        a.status.as_deref(),
-                        c.elevado
-                    ),
-                    column![
-                        text(&a.name).size(14).font(negrito()),
-                        text(format!("@{}", a.usuario)).size(12).style(fraco),
-                    ]
-                    .width(Length::Fill),
-                    checkbox(marcado).size(18),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .padding([6, 8])
-            .style(move |_, st| button::Style {
-                background: matches!(st, button::Status::Hovered)
-                    .then_some(Background::Color(c.forte)),
-                text_color: c.texto,
-                border: Border {
-                    radius: tema::RAIO.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .on_press(Msg::GrupoAlterna(uid)),
-        );
-    }
-
-    let mut corpo = column![
-        text(titulo).size(20).font(negrito()),
-        text(match est.modo {
-            ModoGrupo::Criar => "Escolha quem entra no grupo. Não há limite de pessoas.",
-            ModoGrupo::Adicionar(_) => "Escolha quem entra no grupo.",
-        })
-        .size(13)
-        .style(fraco),
-        text_input("Buscar amigos", &est.busca)
-            .on_input(Msg::GrupoBusca)
-            .padding([8, 10])
-            .size(14)
-            .style(tema::campo),
-        container(scrollable(lista).style(tema::rolagem)).height(300),
-    ]
-    .spacing(12);
-    if let Some(e) = &est.erro {
-        corpo = corpo.push(text(e.clone()).size(13).style(texto_perigo));
-    }
-    let ok = button(text(rotulo_ok).size(14))
-        .padding([8, 16])
-        .style(tema::botao_primario)
-        .on_press_maybe((n > 0 && !est.enviando).then_some(Msg::GrupoConfirma));
-    let rodape = row![
-        space().width(Length::Fill),
-        button(text("Cancelar").size(14))
-            .padding([8, 16])
-            .style(tema::botao_secundario)
-            .on_press(Msg::GrupoCancela),
-        ok,
-    ]
-    .spacing(8);
-    let cartao = container(column![corpo, rodape].spacing(16))
-        .padding(20)
-        .width(440)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(c.lateral)),
-            border: Border {
-                color: c.borda,
-                width: 1.0,
-                radius: tema::RAIO_GRANDE.into(),
-            },
-            ..Default::default()
-        });
-    container(cartao)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center)
-        .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.65))),
-            ..Default::default()
-        })
-        .into()
+    let ok = escolha::confirma(
+        rotulo,
+        (n > 0 && !est.enviando).then_some(Msg::GrupoConfirma),
+    );
+    let erro = est
+        .erro
+        .as_ref()
+        .map(|e| text(e.clone()).size(14).style(texto_perigo).into());
+    let linhas = candidatos.iter().map(|a| {
+        escolha::linha(
+            ui::avatar::avatar(
+                a.avatar.as_deref(),
+                &a.uid,
+                &a.name,
+                32.0,
+                a.status.as_deref(),
+                tema::cores().elevado,
+            ),
+            a.name.clone(),
+            a.usuario.clone(),
+            est.marcados.contains(&a.uid),
+            Msg::GrupoAlterna(a.uid.clone()),
+        )
+    });
+    let cartao = escolha::Janela {
+        titulo: match est.modo {
+            ModoGrupo::Criar => "Adicionar às DMs",
+            ModoGrupo::Adicionar(_) => "Adicionar ao grupo",
+        },
+        subtitulo: "Escolha seus amigos. Não há limite de membros.",
+        busca: ui::efeitos::campo_de_busca(
+            "busca-grupo",
+            "Buscar",
+            &est.busca,
+            Msg::GrupoBusca,
+            None,
+        ),
+        linhas: linhas.collect(),
+        vazio: if carregando {
+            "Carregando amigos…"
+        } else if est.busca.trim().is_empty() {
+            "Nenhum amigo para escolher."
+        } else {
+            "Nenhum amigo com esse nome."
+        },
+        altura_do_rodape: 88.0,
+        rodape: Column::new().extend(erro).push(ok).spacing(12).into(),
+        fecha: Msg::GrupoCancela,
+        app,
+    };
+    ui::efeitos::janela_fechavel("grupo", cartao.cartao(), 0.65, Msg::GrupoCancela)
 }
 
 #[cfg(test)]

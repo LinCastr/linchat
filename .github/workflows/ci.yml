@@ -1,4 +1,13 @@
-# Runs the conversations smoke suite on every push/PR.
+# Roda a suíte de fumaça das conversas (v3) a cada push/PR. Antes disso, rodar os testes
+# era sempre manual — e por isso acontecia quando alguém lembrava.
+#
+# O servidor sobe aqui mesmo, na porta 8099, e os testes falam com ele: é o
+# jeito descrito no CLAUDE.md pra testar sem tocar na produção. A VPS não
+# participa de nada disso.
+#
+# Cuidado com o custo: o repositório é privado, então minuto de Action é
+# cobrado da cota. Por isso o gatilho é push/PR (algumas execuções por dia), e
+# não agendamento.
 name: Testes de fumaça
 
 on:
@@ -24,7 +33,7 @@ jobs:
       - name: Preparar uma cópia descartável do servidor
         run: |
           mkdir -p /tmp/srv
-          cp server.js wordle-words.txt /tmp/srv/
+          cp server.js chess.js wordle-words.txt /tmp/srv/
           cd /tmp/srv && npm init -y >/dev/null && npm install ws
 
       # TOQUE_MS e AVISOS_GRACA_MS só existem para teste: o toque de produção
@@ -32,16 +41,25 @@ jobs:
       - name: Subir o servidor
         run: |
           cd /tmp/srv
-          WORDLE_PALAVRA=crane TOQUE_MS=1500 AVISOS_GRACA_MS=300 PORT=8099 node server.js > /tmp/servidor.log 2>&1 &
+          TURN_SECRET=teste WORDLE_PALAVRA=crane XADREZ_MINUTO_MS=700 TOQUE_MS=1500 AVISOS_GRACA_MS=300 PORT=8099 node server.js > /tmp/servidor.log 2>&1 &
           echo $! > /tmp/servidor.pid
           for i in $(seq 1 40); do
-            if curl -fsS -o /dev/null http://localhost:8099/; then exit 0; fi
+            if curl -sS -o /dev/null http://localhost:8099/; then exit 0; fi
             sleep 0.5
           done
           echo "O servidor não subiu a tempo:"; cat /tmp/servidor.log; exit 1
 
       - name: Conversas, grupos, avisos, toque e convite
         run: NODE_PATH=/tmp/srv/node_modules node scripts/conversas-smoke-test.js http://localhost:8099
+
+      - name: Chess
+        run: NODE_PATH=/tmp/srv/node_modules node scripts/xadrez-smoke-test.js http://localhost:8099
+
+      - name: Files, limits, deleting groups, games
+        run: NODE_PATH=/tmp/srv/node_modules node scripts/arquivos-smoke-test.js http://localhost:8099
+
+      - name: Link preview
+        run: node scripts/previa-smoke-test.js
 
       - name: Log do servidor (quando algo falha)
         if: failure()

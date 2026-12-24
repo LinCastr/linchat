@@ -37,7 +37,7 @@ jobs:
           echo "CXX=clang++-21" >> "$GITHUB_ENV"
           echo "LIBCLANG_PATH=/usr/lib/llvm-21/lib" >> "$GITHUB_ENV"
 
-      # PipeWire (concord-audio), glib/X11/GBM (libwebrtc), Wayland/xkbcommon
+      # PipeWire (linchat-audio), glib/X11/GBM (libwebrtc), Wayland/xkbcommon
       # (iced) and V4L2 headers (camera capture).
       - name: Install system libraries
         run: |

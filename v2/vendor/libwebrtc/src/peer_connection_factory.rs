@@ -186,6 +186,11 @@ pub mod native {
         // ADM recording control
         // Use this to disable microphone when only using NativeAudioSource
         fn set_adm_recording_enabled(&self, enabled: bool);
+
+        /// Linchat: opens the platform audio again if its sound stopped (the
+        /// sound server restarted). To be called now and then; `true` when the
+        /// devices have to be chosen again.
+        fn revive_platform_adm(&self) -> bool;
         fn adm_recording_enabled(&self) -> bool;
 
         // ADM playout control
@@ -312,6 +317,10 @@ pub mod native {
 
         fn enable_builtin_ns(&self, enable: bool) -> bool {
             self.handle.enable_builtin_ns(enable)
+        }
+
+        fn revive_platform_adm(&self) -> bool {
+            self.handle.revive_platform_adm()
         }
 
         fn set_adm_recording_enabled(&self, enabled: bool) {

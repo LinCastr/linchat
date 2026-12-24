@@ -24,6 +24,7 @@
 #include <string_view>
 #include <utility>
 
+#include "absl/strings/match.h"
 #include "api/video/video_frame.h"
 #include "modules/video_coding/include/video_error_codes.h"
 
@@ -34,6 +35,7 @@
 #include "livekit/encoded_video_frame_buffer.h"
 #include "livekit/objc_video_factory.h"
 #include "livekit/passthrough_video_encoder.h"
+#include "livekit/shared_video_encoder.h"
 #include "livekit/webrtc.h"
 #include "media/base/media_constants.h"
 #include "media/engine/simulcast_encoder_adapter.h"
@@ -300,6 +302,77 @@ using Factory = webrtc::VideoEncoderFactoryTemplate<
 #endif
     webrtc::LibvpxVp9EncoderTemplateAdapter>;
 
+namespace {
+
+// libvpx picks VP8 threads from the core count (8 of them at 1920x1080 with
+// more than 8 cores) and they busy-wait. With one encoder per peer they soon
+// outnumber the cores: no frame leaves and the voice stops too. Reporting at
+// most 4 cores keeps 2 threads, which held 1080p60 for three peers on 4 cores.
+constexpr int kMaxEncoderCores = 4;
+
+class CoreCappedEncoder : public webrtc::VideoEncoder {
+ public:
+  explicit CoreCappedEncoder(std::unique_ptr<webrtc::VideoEncoder> inner)
+      : inner_(std::move(inner)) {}
+
+  void SetFecControllerOverride(
+      webrtc::FecControllerOverride* fec_controller_override) override {
+    inner_->SetFecControllerOverride(fec_controller_override);
+  }
+  int InitEncode(const webrtc::VideoCodec* codec_settings,
+                 const Settings& settings) override {
+    Settings capped = settings;
+    capped.number_of_cores = std::min(capped.number_of_cores, kMaxEncoderCores);
+    return inner_->InitEncode(codec_settings, capped);
+  }
+  int32_t RegisterEncodeCompleteCallback(
+      webrtc::EncodedImageCallback* callback) override {
+    return inner_->RegisterEncodeCompleteCallback(callback);
+  }
+  int32_t Release() override { return inner_->Release(); }
+  int32_t Encode(
+      const webrtc::VideoFrame& frame,
+      const std::vector<webrtc::VideoFrameType>* frame_types) override {
+    return inner_->Encode(frame, frame_types);
+  }
+  void SetRates(const RateControlParameters& parameters) override {
+    inner_->SetRates(parameters);
+  }
+  void OnPacketLossRateUpdate(float packet_loss_rate) override {
+    inner_->OnPacketLossRateUpdate(packet_loss_rate);
+  }
+  void OnRttUpdate(int64_t rtt_ms) override { inner_->OnRttUpdate(rtt_ms); }
+  void OnLossNotification(const LossNotification& loss_notification) override {
+    inner_->OnLossNotification(loss_notification);
+  }
+  EncoderInfo GetEncoderInfo() const override {
+    return inner_->GetEncoderInfo();
+  }
+
+ private:
+  const std::unique_ptr<webrtc::VideoEncoder> inner_;
+};
+
+std::unique_ptr<webrtc::VideoEncoder> CreateSoftwareEncoder(
+    const webrtc::Environment& env,
+    const webrtc::SdpVideoFormat& format) {
+  auto make = [env, format]() -> std::unique_ptr<webrtc::VideoEncoder> {
+    auto encoder = Factory().Create(env, format);
+    if (!encoder) {
+      return nullptr;
+    }
+    return std::make_unique<CoreCappedEncoder>(std::move(encoder));
+  };
+  // To compare, or to rule it out: one encoder per connection, as upstream.
+  static const bool own = std::getenv("LINCHAT_OWN_ENCODERS") != nullptr;
+  if (own || !absl::EqualsIgnoreCase(format.name, "VP8")) {
+    return make();
+  }
+  return MakeSharedEncoder(make);
+}
+
+}  // namespace
+
 rust::Vec<VideoEncoderBackend> video_encoder_backend_list() {
   rust::Vec<VideoEncoderBackend> backends;
   backends.push_back(VideoEncoderBackend::Auto);
@@ -520,7 +593,7 @@ VideoEncoderFactory::InternalFactory::Create(
         webrtc::FuzzyMatchSdpVideoFormat(Factory().GetSupportedFormats(),
                                          stripped_format);
     if (original_format) {
-      auto encoder = Factory().Create(env, *original_format);
+      auto encoder = CreateSoftwareEncoder(env, *original_format);
       if (encoder) {
         return encoder;
       }
@@ -583,7 +656,7 @@ VideoEncoderFactory::InternalFactory::Create(
                                        stripped_format);
 
   if (original_format) {
-    return Factory().Create(env, *original_format);
+    return CreateSoftwareEncoder(env, *original_format);
   }
 
   RTC_LOG(LS_ERROR) << "No VideoEncoder found for " << stripped_format.name;

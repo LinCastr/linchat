@@ -1,7 +1,8 @@
 //! Janela "Mensagens favoritas": retratos guardados no servidor, por pessoa.
 
-use iced::widget::{Column, button, column, container, row, scrollable, text};
-use iced::{Alignment, Background, Border, Element, Length};
+use crate::ui::fluido::{button, scrollable};
+use iced::widget::{Column, column, container, row, text};
+use iced::{Alignment, Element, Length};
 
 use crate::api::Favorito;
 use crate::avisos::Conversa;
@@ -18,7 +19,7 @@ pub struct EstadoFavoritos {
 
 fn resumo(f: &Favorito) -> String {
     if !f.texto.is_empty() {
-        return f.texto.clone();
+        return super::marcacao::limpa(&f.texto);
     }
     match f.tipo.as_str() {
         "imagem" => "Imagem".into(),
@@ -40,11 +41,11 @@ pub fn modal<'a>(
             lista = lista.push(text("Carregando…").size(13).style(fraco));
         }
         Some(v) if v.is_empty() => {
-            lista = lista.push(
-                text("Nenhuma mensagem favorita ainda. Use o menu “⋯” de uma mensagem para favoritar.")
-                    .size(13)
-                    .style(fraco),
-            );
+            lista = lista.push(crate::ui::efeitos::vazio(
+                icones::favorito(),
+                "Use o menu de uma mensagem para guardá-la aqui.",
+                None,
+            ));
         }
         Some(v) => {
             for f in v {
@@ -111,14 +112,6 @@ pub fn modal<'a>(
     container(corpo)
         .padding(20)
         .width(480)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(c.lateral)),
-            border: Border {
-                color: c.borda,
-                width: 1.0,
-                radius: tema::RAIO_GRANDE.into(),
-            },
-            ..Default::default()
-        })
+        .style(tema::flutuante)
         .into()
 }

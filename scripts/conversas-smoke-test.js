@@ -91,6 +91,23 @@ async function main() {
   await http('POST', '/api/amigos/pedir', { usuario: D.usuario }, C.ck);
   await http('POST', '/api/amigos/responder', { uid: C.uid, aceita: true }, D.ck);
 
+  // --- relay credentials (server started with TURN_SECRET=teste) ----------
+  secao('ICE  relay only for who is logged in');
+  const relay = async (headers) => {
+    const { iceServers } = await (await fetch(base + '/api/ice-config', { headers })).json();
+    return { stun: iceServers.length > 0, cred: iceServers.find(s => s.credential) };
+  };
+  let ice = await relay({ 'X-Forwarded-For': '203.0.113.9' });
+  confere(ice.stun && !ice.cred, 'no session: STUN only');
+  ice = await relay({ 'X-Forwarded-For': '203.0.113.9', cookie: A.ck });
+  const signed = ice.cred && require('crypto').createHmac('sha1', 'teste').update(ice.cred.username).digest('base64');
+  confere(ice.cred?.credential === signed && Number(ice.cred.username) > Date.now() / 1000 + 86400, 'logged in: signed credential that expires');
+  const old = new WebSocket(base.replace('http', 'ws'), { headers: { cookie: A.ck, 'X-Forwarded-For': '203.0.113.9' } });
+  await new Promise(ok => old.on('open', ok));
+  ice = await relay({ 'X-Forwarded-For': '203.0.113.9' });
+  confere(!!ice.cred, 'older app, socket open from the same address: relay');
+  old.close();
+
   // --- A1/A2: conversa direta e grupos ----------------------------------
   secao('A1/A2  conversas e grupos (HTTP)');
   let r = await http('GET', '/api/conversas');
@@ -301,6 +318,43 @@ async function main() {
   }
   wh.close();
 
+  // --- unread messages survive closing the app ------------------------------
+  secao('A6b  unread messages');
+  const gu = (await http('POST', '/api/grupos', { membros: [C.uid] }, A.ck)).j.conversa;
+  const naoLidas = async (quem) => (await http('GET', '/api/conversas', null, quem.ck)).j.conversas.find(c => c.id === gu.id).naoLidas;
+  const wu = await abreWs(A.ck);
+  envia(wu, { type: 'join', conversa: gu.id, espectador: true });
+  await espera(200);
+  envia(wu, { type: 'chat', text: 'before' });
+  await espera(200);
+  confere(await naoLidas(C) === 0, 'an app that never told what was read has nothing unread');
+  av.cai.close();
+  const c1 = await abreWs(C.ck), c2 = await abreWs(C.ck);
+  for (const w of [c1, c2]) envia(w, { type: 'avisos', lidas: true });
+  await espera(200);
+  confere(await naoLidas(C) === 0, 'first time: everything so far counts as read');
+  c1.close();
+  for (const text of ['one', 'two']) { envia(wu, { type: 'chat', text }); await espera(150); }
+  confere(await naoLidas(C) === 2, 'what arrives with the app closed is unread');
+  confere(await naoLidas(A) === 0, 'not for who wrote it');
+  const c3 = await abreWs(C.ck);
+  envia(c3, { type: 'avisos', lidas: true });
+  envia(c3, { type: 'lida', conversa: gu.id });
+  await espera(200);
+  confere(await naoLidas(C) === 0, 'reading it clears the count');
+  confere(!!primeiro(c2, 'lida', m => m.conversa === gu.id) && !primeiro(c3, 'lida'), 'the other devices are told');
+  envia(av.ana, { type: 'ligar', conversa: gu.id });
+  const naChamada = await abreWs(A.ck);
+  envia(naChamada, { type: 'join', conversa: gu.id });
+  await espera(2000);
+  naChamada.close(); wu.close();
+  await espera(500);
+  confere(await naoLidas(C) === 1, 'a missed call is unread');
+  confere(!!primeiro(c3, 'mensagem', m => m.conversa === gu.id && m.sys === 'chamada' && m.conta === true), 'and the notice says it counts');
+  c2.close(); c3.close();
+  av.cai = await abreWs(C.ck); envia(av.cai, { type: 'avisos' });
+  await espera(200);
+
   // --- remoção do grupo: kicked --------------------------------------------
   secao('A2/A3  remover e sair (efeito na conexão)');
   const kb = await abreWs(B.ck);
@@ -376,6 +430,9 @@ async function main() {
   const wf = await abreWs(A.ck);
   envia(wf, { type: 'join', conversa: dm.id });
   await espera(300);
+  // Sent again after a reconnection: the server keeps only one.
+  for (let i = 0; i < 2; i++) { envia(wf, { type: 'chat', text: 'uma vez so', nonce: 'abc' }); await espera(100); }
+  confere(todos(wf, 'chat', m => m.text === 'uma vez so').length === 1 && todos(wf, 'chat-ok', m => m.nonce === 'abc').length === 2, 'mensagem repetida (mesmo nonce) entra uma vez e é confirmada nas duas');
   envia(wf, { type: 'chat', text: 'mensagem para encaminhar' });
   await espera(300);
   const original = primeiro(wf, 'chat', m => m.text === 'mensagem para encaminhar');
@@ -406,6 +463,70 @@ async function main() {
   r = await http('GET', '/api/favoritos', null, A.ck);
   confere(r.j.favoritos.length === 0, 'desfavoritar remove');
   wf.close(); wg.close();
+
+  // --- Older messages and search -------------------------------------------------
+  secao('P1b mensagens antigas e busca');
+  for (let i = 0; i < 30; i++) {
+    await http('POST', `/api/conversas/${g4.id}/encaminhar`, { origem: dm.id, mensagem: original.id, extra: `linha numero ${i}` }, A.ck);
+  }
+  const wo = await abreWs(A.ck);
+  envia(wo, { type: 'join', conversa: g4.id });
+  await espera(400);
+  const h1 = primeiro(wo, 'chat-history');
+  confere(h1 && h1.messages.length === 50 && h1.more === true, 'entrada traz as 50 últimas e avisa que há mais');
+  const rota = `/api/conversas/${g4.id}/mensagens`;
+  r = await http('GET', `${rota}?antes=${h1.messages[0].id}`, null, A.ck);
+  const antigas = r.j.mensagens;
+  confere(r.s === 200 && antigas.length > 0 && r.j.mais === false, 'página anterior chega ao começo');
+  confere(!antigas.some(m => h1.messages.some(x => x.id === m.id)), 'página anterior não repete mensagem');
+  confere(antigas[antigas.length - 1].ts <= h1.messages[0].ts, 'página anterior termina antes da primeira da tela');
+  const alvoAntigo = antigas.find(m => m.text === 'linha numero 0');
+  r = await http('GET', `${rota}?antes=${h1.messages[0].id}&desde=${alvoAntigo.id}`, null, A.ck);
+  confere(r.s === 200 && r.j.mensagens.some(m => m.id === alvoAntigo.id)
+    && r.j.mensagens[r.j.mensagens.length - 1].id === antigas[antigas.length - 1].id, 'pular até uma mensagem traz tudo no meio');
+  r = await http('GET', `${rota}?busca=${encodeURIComponent('NUMERO 0')}`, null, A.ck);
+  confere(r.s === 200 && r.j.mensagens.length === 1 && r.j.mensagens[0].id === alvoAntigo.id, 'busca acha mensagem fora da tela');
+  r = await http('GET', `${rota}?antes=nao-existe`, null, A.ck);
+  confere(r.s === 404, 'página a partir de mensagem inexistente (404)');
+  r = await http('GET', `${rota}?busca=linha`, null, C.ck);
+  confere(r.s === 404, 'quem não é membro não lê (404)');
+  envia(wo, { type: 'chat-react', id: alvoAntigo.id, emoji: '👍' });
+  await espera(300);
+  r = await http('GET', `${rota}?busca=${encodeURIComponent('numero 0')}`, null, A.ck);
+  confere(!!r.j.mensagens[0].reactions['👍'], 'reagir a mensagem antiga fica gravado');
+
+  // Search filters.
+  const acha = async busca => (await http('GET', `${rota}?busca=${encodeURIComponent(busca)}`, null, A.ck)).j.mensagens;
+  const autor = alvoAntigo.uid;
+  const login = [A, B].find(x => x.uid === autor).usuario;
+  confere((await acha(`de:${login} numero 0`)).length === 1 && (await acha(`de:${login}`)).every(m => m.uid === autor), 'busca com de:');
+  confere(!(await acha('de:ninguem numero 0')).length && !(await acha('tem:link')).length, 'filtro que não casa não acha nada');
+  envia(wo, { type: 'chat', text: `olha @${login} https://example.com` });
+  await espera(300);
+  confere((await acha('tem:link')).length === 1 && (await acha(`menciona:${login} olha`)).length === 1, 'busca com tem: e menciona:');
+
+  r = await http('GET', `${rota}?busca=linha&ordem=antigas`, null, A.ck);
+  confere(r.j.mensagens[0].id === alvoAntigo.id && r.j.mensagens.length === 30 && r.j.mais === false, 'busca a partir das mais antigas');
+
+  // Pinned messages.
+  const rotaFix = rota.replace(/mensagens$/, 'fixadas');
+  const fixadas = async () => (await http('GET', rotaFix, null, A.ck)).j.mensagens;
+  confere(!(await fixadas()).length, 'nenhuma fixada no começo');
+  const outra = (await acha('tem:link'))[0];
+  envia(wo, { type: 'chat-pin', id: alvoAntigo.id });
+  envia(wo, { type: 'chat-pin', id: alvoAntigo.id });
+  envia(wo, { type: 'chat-pin', id: outra.id });
+  await espera(400);
+  let fx = await fixadas();
+  confere(fx.length === 2 && fx[0].id === outra.id && fx[1].text === 'linha numero 0', 'guarda várias, a última primeiro');
+  const avisoFix = todos(wo, 'sistema').filter(m => m.sys === 'fixou');
+  confere(avisoFix.length === 2 && avisoFix[0].alvo === alvoAntigo.id, 'fixar avisa na conversa, uma vez por mensagem');
+  envia(wo, { type: 'chat-pin', id: outra.id, fixa: false });
+  await espera(300);
+  confere((await fixadas()).length === 1 && primeiro(wo, 'chat-pin') && todos(wo, 'chat-pin').at(-1).ids.join() === alvoAntigo.id, 'desafixar tira só aquela');
+  r = await http('GET', rotaFix, null, C.ck);
+  confere(r.s === 404, 'quem não é membro não vê as fixadas (404)');
+  wo.close();
 
   // --- P3: status personalizado --------------------------------------------------
   secao('P3  status personalizado');
@@ -490,14 +611,43 @@ async function main() {
   confere(primeiro(ws2, 'som', m => m.id === 'laser').vol === 40, 'sem volume: usa o padrão (40)');
   ws1.close(); ws2.close();
 
+  // --- Reconnecting: the old connection leaves at once --------------------------
+  secao('Reconexão: a conexão velha sai na hora');
+  const r1 = await abreWs(A.ck), r2 = await abreWs(B.ck);
+  envia(r1, { type: 'join', conversa: dm.id });
+  envia(r2, { type: 'join', conversa: dm.id });
+  await espera(300);
+  const idA = primeiro(r1, 'room-info').id, idB = primeiro(r2, 'room-info').id;
+  const r3 = await abreWs(A.ck), r4 = await abreWs(A.ck);
+  envia(r3, { type: 'join', conversa: dm.id, antes: idA });
+  await espera(300);
+  confere(!primeiro(r3, 'room-info').peers.some(p => p.id === idA), 'quem volta não encontra a si mesmo na sala');
+  confere(!!primeiro(r2, 'peer-left', m => m.id === idA) && r1.fechou !== null, 'os outros veem a conexão velha sair');
+  envia(r4, { type: 'join', conversa: dm.id, antes: idB });
+  await espera(300);
+  confere(r2.fechou === null, 'não dá para derrubar a conexão de outra pessoa');
+  for (const w of [r2, r3, r4]) w.close();
+  await espera(200);
+
   // --- P9: perfil com jogos, insígnias, amigos em comum e mural -----------------
   secao('P9  perfil: jogos, insígnias, mural');
   // Amizade A-D só aqui no fim: C e D passam a ter A em comum.
+  const amA = await abreWs(A.ck), amD = await abreWs(D.ck);
+  for (const w of [amA, amD]) envia(w, { type: 'avisos' });
+  await espera(200);
   await http('POST', '/api/amigos/pedir', { usuario: D.usuario }, A.ck);
+  await espera(100);
+  confere(primeiro(amD, 'amizade')?.caso === 'pedido' && primeiro(amD, 'amizade').nome === A.nome && !primeiro(amA, 'amizade'), 'pedido de amizade avisa na hora só quem recebeu');
   await http('POST', '/api/amigos/responder', { uid: A.uid, aceita: true }, D.ck);
+  await espera(100);
+  confere(primeiro(amA, 'amizade')?.caso === 'aceita', 'pedido aceito avisa quem pediu');
   r = await http('GET', '/api/perfil/' + D.usuario, null, C.ck);
   confere(r.s === 200 && r.j.mutuos.length === 1 && r.j.mutuos[0].uid === A.uid, 'amigos em comum aparecem (Ana é amiga de Cai e de Duda)');
   await http('POST', '/api/amigos/remover', { uid: D.uid }, A.ck);
+  await http('POST', '/api/amigos/remover', { uid: D.uid }, A.ck);
+  await espera(100);
+  confere(todos(amD, 'amizade', m => m.caso === 'mudou').length === 1, 'desfazer amizade avisa uma vez; de quem não é amigo, nenhuma');
+  amA.close(); amD.close();
   r = await http('GET', '/api/perfil/' + A.usuario, null, B.ck);
   confere(r.s === 200 && r.j.amigoDeMim === true && r.j.jogos.some(j => j.nome === 'Jogo de Teste' && j.dias === 1), 'amigo vê a coleção de jogos (jogo detectado antes entrou)');
   confere(Array.isArray(r.j.insignias) && Array.isArray(r.j.mutuos), 'perfil traz insígnias e amigos em comum');

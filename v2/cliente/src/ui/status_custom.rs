@@ -1,7 +1,8 @@
 //! Janela "Definir seu status" (print 6): texto + emoji + "Limpar depois de".
 
+use crate::ui::fluido::button;
 use chrono::{Duration, Local};
-use iced::widget::{Column, button, column, container, row, space, text, text_input};
+use iced::widget::{Column, column, container, row, space, text, text_input};
 use iced::{Alignment, Background, Border, Element, Length};
 
 use crate::ui::efeitos::ico;
@@ -167,7 +168,7 @@ pub fn modal<'a>(est: &'a EstadoStatusCustom) -> Element<'a, Msg> {
             container(lista)
                 .padding(4)
                 .style(move |_| container::Style {
-                    background: Some(Background::Color(c.elevado)),
+                    background: Some(Background::Color(c.forte)),
                     border: Border {
                         radius: tema::RAIO.into(),
                         ..Default::default()
@@ -211,15 +212,7 @@ pub fn modal<'a>(est: &'a EstadoStatusCustom) -> Element<'a, Msg> {
     container(corpo)
         .padding(20)
         .width(420)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(c.lateral)),
-            border: Border {
-                color: c.borda,
-                width: 1.0,
-                radius: tema::RAIO_GRANDE.into(),
-            },
-            ..Default::default()
-        })
+        .style(tema::flutuante)
         .into()
 }
 

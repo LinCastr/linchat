@@ -2,7 +2,8 @@
 //! perfil (degradê do cartão), com a prévia ao vivo à direita: cartão de
 //! perfil, mensagem no chat e linha da lista de membros.
 
-use iced::widget::{button, column, container, row, space, text, text_input};
+use crate::ui::fluido::button;
+use iced::widget::{column, container, row, space, text, text_input};
 use iced::{Alignment, Background, Border, Color, Element, Length};
 
 use crate::cosmeticos::{Escolha, EstiloNome, TemaPerfil};
@@ -239,9 +240,8 @@ pub fn linha_de_mensagem<'a>(eu: &Eu<'_>, escolha: &Escolha) -> Element<'a, Msg>
     .style(move |_| container::Style {
         background: Some(Background::Color(c.fundo)),
         border: Border {
-            color: c.borda,
-            width: 1.0,
             radius: tema::RAIO.into(),
+            ..Default::default()
         },
         ..Default::default()
     })
@@ -349,7 +349,7 @@ pub fn modal<'a>(ed: &EdicaoEstilo, eu: &Eu<'_>) -> Element<'a, Msg> {
         );
     }
 
-    let esquerda = iced::widget::scrollable(
+    let esquerda = crate::ui::fluido::scrollable(
         column![
             text("Alterar estilo do nome exibido")
                 .size(20)
@@ -453,9 +453,8 @@ pub fn modal<'a>(ed: &EdicaoEstilo, eu: &Eu<'_>) -> Element<'a, Msg> {
             background: Some(Background::Color(c.fundo)),
             text_color: Some(c.texto),
             border: Border {
-                color: c.borda,
-                width: 1.0,
                 radius: (tema::RAIO_GRANDE + 4.0).into(),
+                ..Default::default()
             },
             ..Default::default()
         });

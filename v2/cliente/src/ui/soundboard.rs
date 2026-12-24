@@ -3,21 +3,18 @@
 //! Exibe o painel de efeitos sonoros rápidos da sala com suporte a silenciamento
 //! global e silenciamento individual por participante.
 
-use std::collections::HashSet;
-
-use iced::widget::{button, column, container, row, slider, svg, text};
+use crate::ui::fluido::button;
+use iced::widget::{column, container, row, slider, svg, text};
 use iced::{Alignment, Element, Length};
 
 use crate::som::{SONS, VOLUME_PADRAO};
-use crate::{Msg, destaque, fraco, icones, negrito, tema};
+use crate::{Msg, fraco, icones, negrito, tema};
 
 /// Estado do soundboard da sala no cliente.
 #[derive(Debug, Clone)]
 pub struct EstadoSoundboard {
-    /// Se o usuário silenciou o soundboard inteiro da sala.
+    /// Copy of `PrefsConversas::soundboard_mudo`, for the panel.
     pub mudo_global: bool,
-    /// Nomes ou UIDs de participantes cujos sons foram silenciados individualmente.
-    pub silenciados: HashSet<String>,
     /// Volume (0–100) dos sons que EU solto: vale igual para quem ouve.
     pub volume: u8,
 }
@@ -26,7 +23,6 @@ impl Default for EstadoSoundboard {
     fn default() -> Self {
         Self {
             mudo_global: false,
-            silenciados: HashSet::new(),
             volume: carrega_volume(),
         }
     }
@@ -34,7 +30,7 @@ impl Default for EstadoSoundboard {
 
 fn arquivo_volume() -> Option<std::path::PathBuf> {
     Some(
-        directories::ProjectDirs::from("", "", "lincast-chat")?
+        directories::ProjectDirs::from("", "", "linchat")?
             .config_dir()
             .join("soundboard.json"),
     )
@@ -59,22 +55,6 @@ pub fn salva_volume(volume: u8) {
     }
 }
 
-impl EstadoSoundboard {
-    /// Alterna o silenciamento individual de um participante.
-    pub fn alterna_silenciado(&mut self, id_ou_nome: &str) {
-        if self.silenciados.contains(id_ou_nome) {
-            self.silenciados.remove(id_ou_nome);
-        } else {
-            self.silenciados.insert(id_ou_nome.to_string());
-        }
-    }
-
-    /// Verifica se um determinado participante está com sons silenciados.
-    pub fn esta_silenciado(&self, id_ou_nome: &str) -> bool {
-        self.mudo_global || self.silenciados.contains(id_ou_nome)
-    }
-}
-
 fn icone_do_som(id: &str) -> svg::Handle {
     match id {
         "buzina" => icones::megafone(),
@@ -90,146 +70,80 @@ fn icone_do_som(id: &str) -> svg::Handle {
     }
 }
 
+/// Room the panel needs, to decide which side of the button it opens on.
+pub const ALTURA: f32 = 280.0;
+
 /// Renderiza o painel completo do soundboard da sala.
 pub fn painel_soundboard<'a>(estado: &'a EstadoSoundboard) -> Element<'a, Msg> {
     let c = tema::cores();
-    let titulo = text("Soundboard").size(13).font(negrito()).style(destaque);
-
-    let botao_mudo = button(
-        row![
-            crate::ui::efeitos::ico(
-                if estado.mudo_global {
-                    icones::volume_mudo()
-                } else {
-                    icones::volume()
-                },
-                13.0,
-                c.texto
-            ),
-            text(if estado.mudo_global {
-                "Reativar sons da sala"
+    let botao_mudo = crate::ui::efeitos::com_dica(
+        crate::botao_icone(
+            if estado.mudo_global {
+                icones::volume_mudo()
             } else {
-                "Silenciar sala"
-            })
-            .size(11)
-            .font(negrito()),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center),
-    )
-    .padding([3, 8])
-    .style(if estado.mudo_global {
-        tema::botao_perigo
-    } else {
-        tema::botao_secundario
-    })
-    .on_press(Msg::AlternaMuteSoundboardGlobal);
-
-    let topo = row![titulo, botao_mudo]
-        .spacing(10)
-        .align_y(Alignment::Center);
-
-    // Volume de quem solta: vale para todos que ouvem.
-    // Rótulo em cima do slider: ao lado ele saía cortado na borda do popup.
-    let volume = column![
-        text("Volume dos sons que você solta (todos ouvem igual)")
-            .size(11)
-            .style(fraco),
-        row![
-            crate::ui::efeitos::ico(icones::volume_baixo(), 14.0, c.texto_medio),
-            slider(0..=100u8, estado.volume, Msg::VolumeSoundboard)
-                .on_release(Msg::SalvaVolumeSoundboard)
-                .style(tema::estilo_slider)
-                .width(Length::Fill),
-            text(format!("{}%", estado.volume))
-                .size(11)
-                .width(34)
-                .style(fraco),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
-    ]
-    .spacing(4);
-
-    // Grade dos 10 sons organizados em 2 linhas de 5 botões
-    let mut linha1 = row![].spacing(6).align_y(Alignment::Center);
-    let mut linha2 = row![].spacing(6).align_y(Alignment::Center);
-
-    for (i, &(id, rotulo)) in SONS.iter().enumerate() {
-        let b = button(
-            row![
-                crate::ui::efeitos::ico(icone_do_som(id), 14.0, c.texto_medio),
-                text(rotulo).size(12).font(negrito()),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .padding([6, 9])
-        .style(tema::botao_secundario)
-        .on_press(Msg::TocarSom(id.to_string()));
-
-        if i < 5 {
-            linha1 = linha1.push(b);
+                icones::volume()
+            },
+            false,
+            estado.mudo_global,
+            Some(Msg::AlternaMuteSoundboardGlobal),
+        ),
+        if estado.mudo_global {
+            "Voltar a ouvir os sons"
         } else {
-            linha2 = linha2.push(b);
+            "Não ouvir os sons"
+        },
+        iced::widget::tooltip::Position::Top,
+    );
+    let topo = row![
+        text("Soundboard")
+            .size(16)
+            .font(negrito())
+            .width(Length::Fill),
+        botao_mudo,
+    ]
+    .align_y(Alignment::Center);
+
+    // Equal tiles, five per row, icon above the name.
+    let mut grade = column![].spacing(8);
+    for linha in SONS.chunks(5) {
+        let mut r = row![].spacing(8);
+        for &(id, rotulo) in linha {
+            r = r.push(
+                button(
+                    column![
+                        crate::ui::efeitos::ico(icone_do_som(id), 22.0, c.texto),
+                        text(rotulo).size(12).font(negrito()),
+                    ]
+                    .spacing(6)
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center),
+                )
+                .padding([12, 4])
+                .width(Length::Fill)
+                .style(tema::botao_secundario)
+                .on_press(Msg::TocarSom(id.to_string())),
+            );
         }
+        grade = grade.push(r);
     }
 
-    let dica = text("Um som a cada 2 s.").size(11).style(fraco);
-
-    let painel = column![topo, volume, linha1, linha2, dica].spacing(8);
+    // Volume de quem solta: vale para todos que ouvem.
+    let volume = row![
+        text("Volume para todos").size(13).style(fraco),
+        slider(0..=100u8, estado.volume, Msg::VolumeSoundboard)
+            .on_release(Msg::SalvaVolumeSoundboard)
+            .style(tema::estilo_slider)
+            .width(Length::Fill),
+        text(format!("{}%", estado.volume)).size(13).width(38),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
 
     // Largura fixa: o slider ocupa o que sobra (com `Fill` solto o popup
     // crescia até sair da tela).
-    container(painel)
-        .width(470)
-        .padding([8, 12])
-        .style(tema::painel_lateral)
+    container(column![topo, grade, volume].spacing(12))
+        .width(460)
+        .padding(16)
+        .style(tema::flutuante)
         .into()
-}
-
-/// Botão compacto para silenciar os sons de um participante específico na linha de pessoa.
-// Sem consumidor até o menu de contexto (C5) e o palco da chamada (C8).
-#[allow(dead_code)]
-pub fn botao_silenciar_participante<'a>(nome: &'a str, silenciado: bool) -> Element<'a, Msg> {
-    let c = tema::cores();
-    button(crate::ui::efeitos::ico(
-        if silenciado {
-            icones::volume_mudo()
-        } else {
-            icones::volume()
-        },
-        12.0,
-        c.texto,
-    ))
-    .padding([2, 5])
-    .style(if silenciado {
-        tema::botao_perigo
-    } else {
-        tema::botao_secundario
-    })
-    .on_press(Msg::AlternaMuteSoundboardPessoa(nome.to_string()))
-    .into()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn testa_estado_soundboard_silenciamento() {
-        let mut st = EstadoSoundboard::default();
-        assert!(!st.esta_silenciado("Alice"));
-
-        st.alterna_silenciado("Alice");
-        assert!(st.esta_silenciado("Alice"));
-        assert!(!st.esta_silenciado("Bob"));
-
-        st.alterna_silenciado("Alice");
-        assert!(!st.esta_silenciado("Alice"));
-
-        st.mudo_global = true;
-        assert!(st.esta_silenciado("Alice"));
-        assert!(st.esta_silenciado("Bob"));
-    }
 }

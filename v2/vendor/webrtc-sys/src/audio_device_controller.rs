@@ -57,6 +57,7 @@ pub mod ffi {
         fn enable_builtin_ns(self: &AudioDeviceController, enable: bool) -> bool;
 
         fn set_adm_recording_enabled(self: &AudioDeviceController, enabled: bool);
+        fn revive_platform_adm(self: &AudioDeviceController) -> bool;
         fn adm_recording_enabled(self: &AudioDeviceController) -> bool;
 
         fn set_adm_playout_enabled(self: &AudioDeviceController, enabled: bool);

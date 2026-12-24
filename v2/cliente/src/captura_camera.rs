@@ -17,6 +17,9 @@ use v4l::io::traits::CaptureStream;
 use v4l::video::Capture;
 use v4l::{FourCC, context};
 
+/// Whether my own camera is shown to me as in a mirror.
+pub static ESPELHO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DispositivoCamera {
     pub indice: usize,
@@ -65,6 +68,47 @@ pub struct CapturaCamera {
     pub quadros: Arc<Mutex<u64>>,
 }
 
+const YUYV: &[u8; 4] = b"YUYV";
+const MJPG: &[u8; 4] = b"MJPG";
+
+/// The largest image up to 1280x720 the camera gives at 24 fps or more. At the
+/// same size, YUYV: it does not need decoding.
+fn melhor_formato(opcoes: &[(FourCC, u32, u32, f32)]) -> Option<(FourCC, u32, u32)> {
+    opcoes
+        .iter()
+        .filter(|(_, w, h, fps)| *w <= 1280 && *h <= 720 && *fps >= 24.0)
+        .max_by_key(|(f, w, h, _)| (w * h, f.repr == *YUYV))
+        .map(|(f, w, h, _)| (*f, *w, *h))
+}
+
+/// Sets up the format of the call and of the preview: webcams usually give 720p
+/// at 30 fps only as MJPG, and 10 fps as YUYV.
+pub fn configura(dev: &v4l::Device) -> std::io::Result<v4l::Format> {
+    let mut opcoes = Vec::new();
+    for codigo in [YUYV, MJPG].map(FourCC::new) {
+        for t in dev.enum_framesizes(codigo).unwrap_or_default() {
+            for d in t.size.to_discrete() {
+                let intervalos = dev
+                    .enum_frameintervals(codigo, d.width, d.height)
+                    .unwrap_or_default();
+                for i in intervalos {
+                    let v4l::frameinterval::FrameIntervalEnum::Discrete(f) = i.interval else {
+                        continue;
+                    };
+                    let fps = f.denominator as f32 / f.numerator.max(1) as f32;
+                    opcoes.push((codigo, d.width, d.height, fps));
+                }
+            }
+        }
+    }
+    let (codigo, w, h) = melhor_formato(&opcoes).unwrap_or((FourCC::new(YUYV), 640, 480));
+    let mut fmt = dev.format()?;
+    (fmt.fourcc, fmt.width, fmt.height) = (codigo, w, h);
+    let fmt = dev.set_format(&fmt).or_else(|_| dev.format())?;
+    let _ = dev.set_params(&v4l::video::capture::Parameters::with_fps(30));
+    Ok(fmt)
+}
+
 impl CapturaCamera {
     pub fn para(&self) {
         let _ = self.parar.send(());
@@ -76,8 +120,6 @@ impl CapturaCamera {
 /// para exibição da própria câmera na interface.
 pub fn inicia(
     indice: usize,
-    largura_alvo: u32,
-    altura_alvo: u32,
     tx_quadros_local: Option<tokio::sync::mpsc::UnboundedSender<(u32, u32, Vec<u8>)>>,
 ) -> Result<CapturaCamera> {
     let (tx_res, rx_res) = mpsc::channel::<Option<VideoResolution>>();
@@ -90,18 +132,7 @@ pub fn inicia(
         let quadros = quadros.clone();
         std::thread::Builder::new()
             .name("captura-camera".into())
-            .spawn(move || {
-                laco_captura(
-                    indice,
-                    largura_alvo,
-                    altura_alvo,
-                    tx_res,
-                    rx_parar,
-                    fonte,
-                    quadros,
-                    tx_quadros_local,
-                )
-            })
+            .spawn(move || laco_captura(indice, tx_res, rx_parar, fonte, quadros, tx_quadros_local))
             .map_err(|e| anyhow!("não consegui criar thread de captura: {e}"))?;
     }
 
@@ -125,8 +156,6 @@ pub fn inicia(
 #[allow(clippy::too_many_arguments)]
 fn laco_captura(
     indice: usize,
-    largura_alvo: u32,
-    altura_alvo: u32,
     tx_res: mpsc::Sender<Option<VideoResolution>>,
     rx_parar: mpsc::Receiver<()>,
     fonte: Arc<Mutex<Option<NativeVideoSource>>>,
@@ -142,23 +171,14 @@ fn laco_captura(
         }
     };
 
-    // Tenta configurar preferencialmente YUYV ou MJPG
-    let mut fmt = match dev.format() {
+    let fmt = match configura(&dev) {
         Ok(f) => f,
         Err(e) => {
-            log::error!("[camera] falha ao consultar formato de vídeo: {e}");
+            log::error!("[camera] falha ao configurar o formato de vídeo: {e}");
             let _ = tx_res.send(None);
             return;
         }
     };
-
-    fmt.width = largura_alvo;
-    fmt.height = altura_alvo;
-    // Tenta definir formato YUYV por padrão; se falhar, tenta manter o padrão do dispositivo
-    fmt.fourcc = FourCC::new(b"YUYV");
-    let fmt = dev
-        .set_format(&fmt)
-        .unwrap_or_else(|_| dev.format().unwrap_or(fmt));
 
     let fourcc = fmt.fourcc;
     let (w, h) = (fmt.width, fmt.height);
@@ -174,6 +194,7 @@ fn laco_captura(
     };
 
     let mut avisou = false;
+    let mut erros = 0;
     let mut quadro_rtc = VideoFrame {
         rotation: VideoRotation::VideoRotation0,
         timestamp_us: 0,
@@ -192,11 +213,16 @@ fn laco_captura(
         let (buf, _meta) = match stream.next() {
             Ok(par) => par,
             Err(e) => {
+                erros += 1;
                 log::warn!("[camera] erro ao ler quadro: {e}");
+                if erros == 20 {
+                    break; // Unplugged: dropping `tx_local` tells the call.
+                }
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             }
         };
+        erros = 0;
 
         let mut converteu = false;
         if fourcc == FourCC::new(b"YUYV") && buf.len() >= (w * h * 2) as usize {
@@ -209,6 +235,9 @@ fn laco_captura(
             && let Ok(img) = image::load_from_memory_with_format(buf, image::ImageFormat::Jpeg)
         {
             let img_rgba = img.to_rgba8();
+            if img_rgba.dimensions() != (w, h) {
+                continue;
+            }
             let raw_rgba = img_rgba.as_raw();
             let (sy, su, sv) = quadro_rtc.buffer.strides();
             let (y, u, v) = quadro_rtc.buffer.data_mut();
@@ -295,5 +324,35 @@ pub fn converte_yuyv_para_rgba(yuyv: &[u8], w: usize, h: usize, rgba: &mut [u8])
             rgba[base..base + 4].copy_from_slice(&[r0, g0, b0, 255]);
             rgba[base + 4..base + 8].copy_from_slice(&[r1, g1, b1, 255]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn camera_usa_720p_so_se_for_fluida() {
+        let (y, m) = (FourCC::new(YUYV), FourCC::new(MJPG));
+        // A common webcam: 720p is smooth only as MJPG.
+        let comum = [
+            (m, 1920, 1080, 30.0),
+            (m, 1280, 720, 30.0),
+            (m, 640, 480, 30.0),
+            (y, 1280, 720, 10.0),
+            (y, 640, 480, 30.0),
+        ];
+        assert_eq!(melhor_formato(&comum), Some((m, 1280, 720)));
+        assert_eq!(melhor_formato(&comum[2..]), Some((y, 640, 480)));
+        assert_eq!(melhor_formato(&[(y, 1280, 720, 5.0)]), None);
+    }
+
+    /// What the machine's own camera would be opened with; it stays off.
+    /// `cargo test -p linchat formato_da_camera_real -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn formato_da_camera_real() {
+        let dev = v4l::Device::new(0).expect("câmera 0");
+        println!("{}", configura(&dev).unwrap());
     }
 }

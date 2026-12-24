@@ -72,9 +72,33 @@ pub mod ffi {
         type LogSink;
 
         fn create_random_uuid() -> String;
+        fn set_mic_gate(level: f32);
         fn video_encoder_backend_list() -> Vec<VideoEncoderBackend>;
-        fn new_log_sink(fnc: fn(String, LoggingSeverity)) -> UniquePtr<LogSink>;
+        fn new_log_sink(fnc: fn(String, LoggingSeverity), verbose: bool) -> UniquePtr<LogSink>;
+    }
+
+    extern "Rust" {
+        fn filter_mic(samples: &mut [f32], rate: i32);
     }
 }
 
 impl_thread_safety!(ffi::LogSink, Send + Sync);
+
+/// Linchat: what the app does to the microphone after WebRTC's own processing:
+/// 10 ms at a time, one channel, on the scale of an `i16`, and the rate.
+pub type MicFilter = Box<dyn FnMut(&mut [f32], i32) + Send>;
+
+static MIC_FILTER: std::sync::Mutex<Option<MicFilter>> = std::sync::Mutex::new(None);
+
+pub fn set_mic_filter(filter: Option<MicFilter>) {
+    *MIC_FILTER.lock().unwrap_or_else(|e| e.into_inner()) = filter;
+}
+
+fn filter_mic(samples: &mut [f32], rate: i32) {
+    // On the audio thread: while the app is changing it, this buffer goes as is.
+    if let Ok(mut f) = MIC_FILTER.try_lock() {
+        if let Some(f) = f.as_mut() {
+            f(samples, rate);
+        }
+    }
+}

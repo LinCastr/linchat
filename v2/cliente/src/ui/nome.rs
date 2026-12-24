@@ -3,8 +3,9 @@
 //! efeitos são feitos com camadas do mesmo texto deslocadas (contorno, brilho,
 //! sombra) e com uma cor por letra (degradê, prisma).
 
+use crate::ui::uma_linha::uma_linha;
 use iced::widget::text::Span;
-use iced::widget::{container, span, stack, text};
+use iced::widget::{container, span, stack};
 use iced::{Color, Element, Font, Padding, font};
 
 use crate::Msg;
@@ -215,7 +216,7 @@ pub fn nome<'a>(
     fonte_padrao: Font,
 ) -> Element<'a, Msg> {
     let Some(e) = estilo.filter(|e| !e.vazio()) else {
-        return text(t.to_string())
+        return uma_linha(t)
             .size(tamanho)
             .color(cor_padrao)
             .font(fonte_padrao)
@@ -232,7 +233,11 @@ pub fn nome<'a>(
         .and_then(cor_hex)
         .unwrap_or_else(|| segunda(c1));
     let simples = |cor: Color| -> Element<'a, Msg> {
-        text(t.to_string()).size(tam).color(cor).font(fonte).into()
+        uma_linha(t.to_string())
+            .size(tam)
+            .color(cor)
+            .font(fonte)
+            .into()
     };
     match e.efeito.as_deref().unwrap_or("solido") {
         "gradiente" => iced::widget::rich_text(spans_por_letra(t, fonte, |k| mistura(c1, c2, k)))

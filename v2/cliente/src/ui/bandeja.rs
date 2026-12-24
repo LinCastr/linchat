@@ -1,13 +1,23 @@
 //! Integração com a bandeja do sistema (StatusNotifierItem no Linux/Wayland/X11).
 //!
-//! Permite que o Lincast Chat permaneça rodando em segundo plano quando a janela
+//! Permite que o Linchat permaneça rodando em segundo plano quando a janela
 //! for fechada (minimizando para a bandeja) e oferece controles rápidos via
 //! menu de contexto (como alternar o microfone mudo e restaurar a janela).
 
 use std::ops::Deref;
 use std::path::PathBuf;
 
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
 use ksni::menu::{CheckmarkItem, MenuItem, StandardItem};
+
+/// Whether the desktop has a tray showing the icon. Without one, a window that
+/// closed into it would be gone.
+static A_VISTA: AtomicBool = AtomicBool::new(true);
+
+pub fn a_vista() -> bool {
+    A_VISTA.load(Relaxed)
+}
 
 /// Wrapper em torno do handle do ksni que implementa Debug para integração com o enum Msg do Iced.
 #[derive(Clone)]
@@ -42,7 +52,7 @@ pub struct ConfigBandeja {
 }
 
 fn arquivo_config() -> Option<PathBuf> {
-    let dir = directories::ProjectDirs::from("", "", "lincast-chat")?;
+    let dir = directories::ProjectDirs::from("", "", "linchat")?;
     Some(dir.config_dir().join("bandeja.json"))
 }
 
@@ -93,7 +103,7 @@ pub fn gera_pixmap_icone() -> Vec<ksni::Icon> {
     }
 }
 
-/// Estado do item da bandeja do Lincast Chat.
+/// Estado do item da bandeja do Linchat.
 pub struct BandejaApp {
     pub tx: tokio::sync::mpsc::UnboundedSender<AcaoBandeja>,
     pub mutado: bool,
@@ -121,18 +131,18 @@ impl BandejaApp {
 
 impl ksni::Tray for BandejaApp {
     fn id(&self) -> String {
-        "lincast-chat".into()
+        "linchat".into()
     }
 
     fn title(&self) -> String {
-        "Lincast Chat".into()
+        "Linchat".into()
     }
 
     fn icon_name(&self) -> String {
         if self.mutado {
             "microphone-sensitivity-muted".into()
         } else {
-            "lincast-chat".into()
+            "linchat".into()
         }
     }
 
@@ -158,13 +168,22 @@ impl ksni::Tray for BandejaApp {
             };
             format!("Em #{s} — {st}")
         } else {
-            "Lincast Chat — Pronto".into()
+            "Linchat — Pronto".into()
         };
         ksni::ToolTip {
-            title: "Lincast Chat".into(),
+            title: "Linchat".into(),
             description: descricao,
             ..Default::default()
         }
+    }
+
+    fn watcher_online(&self) {
+        A_VISTA.store(true, Relaxed);
+    }
+
+    fn watcher_offline(&self, _: ksni::OfflineReason) -> bool {
+        A_VISTA.store(false, Relaxed);
+        true
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
@@ -174,7 +193,7 @@ impl ksni::Tray for BandejaApp {
     fn menu(&self) -> Vec<MenuItem<Self>> {
         vec![
             StandardItem {
-                label: "Abrir Lincast Chat".into(),
+                label: "Abrir Linchat".into(),
                 icon_name: "window-maximize".into(),
                 activate: Box::new(|this: &mut Self| {
                     let _ = this.tx.send(AcaoBandeja::RestaurarJanela);
@@ -184,11 +203,7 @@ impl ksni::Tray for BandejaApp {
             .into(),
             MenuItem::Separator,
             CheckmarkItem {
-                label: if self.mutado {
-                    "Microfone Mudo (Ativado)".into()
-                } else {
-                    "Microfone Mudo".into()
-                },
+                label: "Silenciar microfone".into(),
                 checked: self.mutado,
                 enabled: self.em_chamada,
                 activate: Box::new(|this: &mut Self| {
@@ -211,7 +226,7 @@ impl ksni::Tray for BandejaApp {
             .into(),
             MenuItem::Separator,
             StandardItem {
-                label: "Sair do Lincast Chat".into(),
+                label: "Sair do Linchat".into(),
                 icon_name: "application-exit".into(),
                 activate: Box::new(|this: &mut Self| {
                     let _ = this.tx.send(AcaoBandeja::Sair);
@@ -252,8 +267,8 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut b = BandejaApp::novo(tx, true);
         let t1 = b.tool_tip();
-        assert_eq!(t1.title, "Lincast Chat");
-        assert_eq!(t1.description, "Lincast Chat — Pronto");
+        assert_eq!(t1.title, "Linchat");
+        assert_eq!(t1.description, "Linchat — Pronto");
 
         b.em_chamada = true;
         b.sala = Some("amigos".into());

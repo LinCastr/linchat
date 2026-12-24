@@ -469,7 +469,7 @@ function roomFile(room) {
   return path.join(CHAT_DIR, hash + '.ndjson');
 }
 
-const MAX_MESSAGES_PER_ROOM = 300;
+const MAX_MESSAGES_PER_ROOM = 20000;
 const HISTORY_LIMIT = 50;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const ALLOWED_IMAGE_MIME = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
@@ -590,14 +590,49 @@ function entryId(e) {
   return e.id || crypto.createHash('sha1').update(`${e.from}:${e.ts}`).digest('hex').slice(0, 12);
 }
 
-function readRoomEntries(room) {
+function readRoomLines(room) {
   const file = roomFile(room);
   if (!fs.existsSync(file)) return [];
-  const lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean);
-  return lines.map(line => {
-    try { return JSON.parse(decryptBuf(Buffer.from(line, 'base64')).toString('utf8')); }
-    catch { return null; }
-  }).filter(Boolean);
+  return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean);
+}
+
+function decodeEntry(line) {
+  try { return JSON.parse(decryptBuf(Buffer.from(line, 'base64')).toString('utf8')); }
+  catch { return null; }
+}
+
+function encodeEntry(entry) {
+  return encryptBuf(Buffer.from(JSON.stringify(entry), 'utf8')).toString('base64');
+}
+
+// Messages already received, by `uid nonce` (see `chat`). The newest 2000 are
+// enough: a repeated one comes right after the sender reconnects.
+const noncesRecebidos = new Set();
+function lembraNonce(chave) {
+  noncesRecebidos.add(chave);
+  if (noncesRecebidos.size > 2000) noncesRecebidos.delete(noncesRecebidos.values().next().value);
+}
+
+function readRoomEntries(room) {
+  return readRoomLines(room).map(decodeEntry).filter(Boolean);
+}
+
+// Decrypting is the slow part and a conversation can hold thousands of
+// messages, so the lookups below go from the newest line and stop early.
+function findEntry(room, id) {
+  const lines = readRoomLines(room);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const entry = decodeEntry(lines[i]);
+    if (entry && entryId(entry) === id) return { lines, i, entry };
+  }
+  return null;
+}
+
+// Stores `found.entry` again (or drops the line), leaving the others as they are.
+function saveFound(room, found, drop = false) {
+  if (drop) found.lines.splice(found.i, 1);
+  else found.lines[found.i] = encodeEntry(found.entry);
+  writeRoomLines(room, found.lines);
 }
 
 // Mantém no máximo MAX_MESSAGES_PER_ROOM por sala — evita crescimento sem
@@ -605,29 +640,35 @@ function readRoomEntries(room) {
 // Sala que ficou sem nenhuma mensagem não precisa deixar arquivo vazio pra
 // trás — sem isso cada sala descartável (as dos testes, por exemplo) deixa um
 // resíduo permanente no disco.
-function writeRoomEntries(room, entries) {
+const roomSizes = new Map();   // room -> lines in its file
+
+function writeRoomLines(room, lines) {
   const caminho = roomFile(room);
-  if (!entries.length) {
+  roomSizes.set(room, lines.length);
+  if (!lines.length) {
     try { fs.unlinkSync(caminho); } catch { /* já não existia */ }
     return;
   }
-  const lines = entries.map(e => encryptBuf(Buffer.from(JSON.stringify(e), 'utf8')).toString('base64'));
-  fs.writeFileSync(caminho, lines.join('\n') + '\n');
+  escreveArquivoAtomico(caminho, lines.join('\n') + '\n');
 }
 
-function pruneRoom(room, entries) {
-  if (entries.length <= MAX_MESSAGES_PER_ROOM) return entries;
-  const removed = entries.slice(0, entries.length - MAX_MESSAGES_PER_ROOM);
-  const kept = entries.slice(entries.length - MAX_MESSAGES_PER_ROOM);
-  removed.forEach(e => { if (e.imageId) deleteImage(e.imageId); if (e.arquivo) apagaArquivo(room, e.arquivo.id); });
-  writeRoomEntries(room, kept);
-  return kept;
+function writeRoomEntries(room, entries) {
+  writeRoomLines(room, entries.map(encodeEntry));
 }
 
 function appendMessage(room, entry) {
-  const line = encryptBuf(Buffer.from(JSON.stringify(entry), 'utf8')).toString('base64');
-  fs.appendFileSync(roomFile(room), line + '\n');
-  pruneRoom(room, readRoomEntries(room));
+  if (!roomSizes.has(room)) roomSizes.set(room, readRoomLines(room).length);
+  fs.appendFileSync(roomFile(room), encodeEntry(entry) + '\n');
+  roomSizes.set(room, roomSizes.get(room) + 1);
+  // In batches: pruning at every message would rewrite the file every time.
+  if (roomSizes.get(room) < MAX_MESSAGES_PER_ROOM + 200) return;
+  const lines = readRoomLines(room);
+  for (const line of lines.slice(0, -MAX_MESSAGES_PER_ROOM)) {
+    const e = decodeEntry(line);
+    if (e?.imageId) deleteImage(e.imageId);
+    if (e?.arquivo) apagaArquivo(room, e.arquivo.id);
+  }
+  writeRoomLines(room, lines.slice(-MAX_MESSAGES_PER_ROOM));
 }
 
 // Apaga uma mensagem por id, só se `requesterName` bater com o autor
@@ -635,16 +676,14 @@ function appendMessage(room, entry) {
 // reconexão) pra quem recarregou a página continuar podendo apagar
 // mensagens antigas suas.
 function deleteMessageEntry(room, id, requesterName, requesterUid) {
-  const entries = readRoomEntries(room);
-  const idx = entries.findIndex(e => entryId(e) === id);
-  if (idx === -1) return false;
-  const entry = entries[idx];
+  const found = findEntry(room, id);
+  if (!found) return false;
+  const { entry } = found;
   if (entry.sys) return false;   // mensagem de sistema: nem apagar
   if (!mesmaPessoa(entry.uid, entry.name, requesterUid, requesterName)) return false;
   if (entry.imageId) deleteImage(entry.imageId);
   if (entry.arquivo) apagaArquivo(room, entry.arquivo.id);
-  entries.splice(idx, 1);
-  writeRoomEntries(room, entries);
+  saveFound(room, found, true);
   return true;
 }
 
@@ -652,10 +691,9 @@ function deleteMessageEntry(room, id, requesterName, requesterUid) {
 // é sorteado de novo a cada reconexão). Devolve a entrada atualizada pro
 // handler poder recalcular menção e repassar pra sala.
 function editMessageEntry(room, id, requesterName, requesterUid, novoTexto) {
-  const entries = readRoomEntries(room);
-  const idx = entries.findIndex(e => entryId(e) === id);
-  if (idx === -1) return null;
-  const entry = entries[idx];
+  const found = findEntry(room, id);
+  if (!found) return null;
+  const { entry } = found;
   if (entry.sys) return null;   // mensagem de sistema: nem editar
   if (!mesmaPessoa(entry.uid, entry.name, requesterUid, requesterName)) return null;
   // Mensagem que só tinha imagem não vira mensagem de texto por edição — e
@@ -664,7 +702,7 @@ function editMessageEntry(room, id, requesterName, requesterUid, novoTexto) {
   if (!novoTexto && !entry.imageId && !entry.arquivo) return null;
   entry.text = novoTexto || undefined;
   entry.editedAt = Date.now();
-  writeRoomEntries(room, entries);
+  saveFound(room, found);
   return entry;
 }
 
@@ -693,34 +731,36 @@ function limpaEnquete(bruto) {
     : [];
   // Menos de duas opções não é enquete, é anúncio — e aí o chat já serve.
   if (!pergunta || opcoes.length < 2) return null;
-  return { pergunta, opcoes };
+  // Without `horas` (older apps) it never closes.
+  const horas = Number(bruto.horas);
+  const ate = horas >= 1 && horas <= 14 * 24 ? Date.now() + Math.round(horas * 3600e3) : undefined;
+  return { pergunta, opcoes, ate };
 }
 
 // O voto é guardado por IDENTIDADE (uid quando existe, nome quando não), a
 // mesma chave da moderação e do status: por id de conexão, um F5 daria direito
 // a votar de novo.
 function registraVoto(room, id, chaveDeQuemVota, opcao) {
-  const entries = readRoomEntries(room);
-  const idx = entries.findIndex(e => entryId(e) === id);
-  if (idx === -1) return null;
-  const entry = entries[idx];
+  const found = findEntry(room, id);
+  if (!found) return null;
+  const { entry } = found;
   if (entry.sys || !entry.enquete || !Array.isArray(entry.enquete.opcoes)) return null;
   if (opcao < 0 || opcao >= entry.enquete.opcoes.length) return null;
+  if (entry.enquete.ate && Date.now() >= entry.enquete.ate) return null;
   entry.votos = entry.votos || {};
   // Votar de novo na MESMA opção tira o voto; noutra, troca. É o que a pessoa
   // espera de um botão que fica marcado.
   if (entry.votos[chaveDeQuemVota] === opcao) delete entry.votos[chaveDeQuemVota];
   else entry.votos[chaveDeQuemVota] = opcao;
-  writeRoomEntries(room, entries);
+  saveFound(room, found);
   return entry.votos;
 }
 
 function toggleReaction(room, id, requesterName, emoji) {
   if (!EMOJIS_PERMITIDOS.has(emoji)) return null;
-  const entries = readRoomEntries(room);
-  const idx = entries.findIndex(e => entryId(e) === id);
-  if (idx === -1) return null;
-  const entry = entries[idx];
+  const found = findEntry(room, id);
+  if (!found) return null;
+  const { entry } = found;
   if (entry.sys) return null;
   const reacoes = entry.reactions || {};
   const quem = reacoes[emoji] || [];
@@ -736,15 +776,85 @@ function toggleReaction(room, id, requesterName, emoji) {
   if (quem.length) reacoes[emoji] = quem;
   else delete reacoes[emoji];
   entry.reactions = Object.keys(reacoes).length ? reacoes : undefined;
-  writeRoomEntries(room, entries);
+  saveFound(room, found);
   return entry.reactions || {};
 }
 
 function loadHistoryPayload(room) {
-  const entries = readRoomEntries(room).slice(-HISTORY_LIMIT);
+  const lines = readRoomLines(room);
+  return {
+    messages: entriesPayload(lines.slice(-HISTORY_LIMIT).map(decodeEntry).filter(Boolean)),
+    more: lines.length > HISTORY_LIMIT
+  };
+}
+
+// Older messages of a conversation: the page before `before`; with `since`,
+// everything from a little above that message on; with `term`, the newest
+// messages that contain it.
+const MAX_JUMP = 1000;
+
+// What a search asks for: the text, plus `de:usuario`, `menciona:usuario` and
+// `tem:link|imagem|gif|arquivo|anexo|enquete`.
+const SEARCH_HAS = {
+  link: e => /https?:\/\//i.test(e.text || ''),
+  imagem: e => !!e.imageId,
+  gif: e => !!e.gif,
+  arquivo: e => !!e.arquivo,
+  anexo: e => !!(e.imageId || e.arquivo),
+  enquete: e => !!e.enquete
+};
+
+function searchFilter(term, members) {
+  const tests = [];
+  const uidOf = u => members.find(m => contaPorUid(m)?.usuario?.toLowerCase() === u);
+  const text = term.toLowerCase().replace(/(^|\s)(de|menciona|tem):(\S+)/g, (_, _s, key, v) => {
+    const uid = key === 'tem' ? null : uidOf(v.replace(/^@/, ''));
+    if (key === 'tem') tests.push(Object.hasOwn(SEARCH_HAS, v) ? SEARCH_HAS[v] : () => false);
+    else if (key === 'de') tests.push(e => !!uid && e.uid === uid);
+    else tests.push(e => !!uid && !!e.mentionUids?.includes(uid));
+    return ' ';
+  }).replace(/\s+/g, ' ').trim();
+  if (text) tests.push(e => `${e.text || ''} ${e.enquete?.pergunta || ''}`.toLowerCase().includes(text));
+  return e => tests.length > 0 && tests.every(t => t(e));
+}
+
+function olderMessages(room, { before, since, term, oldest, members }) {
+  if (term) {
+    const wanted = searchFilter(term, members);
+    const found = [];
+    const lines = readRoomLines(room);
+    if (!oldest) lines.reverse();
+    for (const line of lines) {
+      if (found.length === HISTORY_LIMIT) break;
+      const e = decodeEntry(line);
+      if (e && !e.sys && wanted(e)) found.push(e);
+    }
+    if (!oldest) found.reverse();
+    return { messages: entriesPayload(found), more: found.length === HISTORY_LIMIT };
+  }
+  const at = findEntry(room, before);
+  if (!at) return null;
+  let from = Math.max(0, at.i - HISTORY_LIMIT);
+  if (since) {
+    from = at.i;
+    let target = -1;
+    while (from > 0 && at.i - from < MAX_JUMP && target === -1) {
+      const e = decodeEntry(at.lines[--from]);
+      if (e && entryId(e) === since) target = from;
+    }
+    if (target === -1) return null;
+    from = Math.max(0, target - 10);
+  }
+  return {
+    messages: entriesPayload(at.lines.slice(from, at.i).map(decodeEntry).filter(Boolean)),
+    more: from > 0
+  };
+}
+
+function entriesPayload(entries) {
   return entries.map(e => {
     if (e.sys) return { type: 'sistema', id: entryId(e), sys: e.sys, texto: e.texto, hora: e.hora || e.ts, ts: e.ts,
-      quem: e.quem, duracao: e.duracao, perdeu: e.perdeu };
+      quem: e.quem, duracao: e.duracao, perdeu: e.perdeu, alvo: e.alvo };
     const out = {
       type: 'chat', id: entryId(e), from: e.from, uid: e.uid || undefined, name: e.name, text: e.text,
       replyTo: e.replyTo || undefined, ts: e.ts,
@@ -756,6 +866,7 @@ function loadHistoryPayload(room) {
       fwd: e.fwd || undefined,
       app: e.app || undefined,
       wordle: e.wordle || undefined,
+      xadrez: e.app === 'xadrez' ? partidaParaCliente(xadrez.partidas[e.xadrez]) || { id: e.xadrez } : undefined,
       enquete: e.enquete || undefined,
       votos: e.votos && Object.keys(e.votos).length ? e.votos : undefined,
       reactions: e.reactions && Object.keys(e.reactions).length ? e.reactions : undefined
@@ -843,6 +954,208 @@ function sgdbGet(caminho, comoBuffer) {
   });
 }
 
+// --- Link previews -------------------------------------------------------
+// The server opens the page, never the app: whoever sends a link would learn
+// the IP address of everyone who reads the message. Any address may arrive
+// here, so only public ones on ports 80/443 are reached (SSRF), and what comes
+// back is limited in size, time and redirects.
+const REDE_PRIVADA = new net.BlockList();
+for (const [ip, bits] of [
+  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16],
+  ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.0.2.0', 24], ['192.88.99.0', 24], ['192.168.0.0', 16],
+  ['198.18.0.0', 15], ['198.51.100.0', 24], ['203.0.113.0', 24], ['224.0.0.0', 4], ['240.0.0.0', 4]
+]) REDE_PRIVADA.addSubnet(ip, bits, 'ipv4');
+const IPV6_PUBLICO = new net.BlockList();
+IPV6_PUBLICO.addSubnet('2000::', 3, 'ipv6');
+// Inside 2000::/3, but these carry an IPv4 address or are documentation.
+for (const [ip, bits] of [['2001::', 32], ['2001:db8::', 32], ['2002::', 16]]) REDE_PRIVADA.addSubnet(ip, bits, 'ipv6');
+
+function ipPublico(ip) {
+  const v = net.isIP(ip);
+  if (v === 4) return !REDE_PRIVADA.check(ip, 'ipv4');
+  return v === 6 && IPV6_PUBLICO.check(ip, 'ipv6') && !REDE_PRIVADA.check(ip, 'ipv6');
+}
+
+// The address checked is the one connected to: checking first and letting the
+// request resolve the name again would allow a different answer in between.
+function buscaIpPublico(host, opcoes, cb) {
+  dns.lookup(host, { all: true, family: opcoes.family || 0 }).then((ips) => {
+    if (!ips.length || !ips.every(i => ipPublico(i.address))) { cb(new Error('endereço não público')); return; }
+    if (opcoes.all) cb(null, ips); else cb(null, ips[0].address, ips[0].family);
+  }, cb);
+}
+
+// Only the test suite turns this on, to reach its local pages.
+const PREVIA_LOCAL = process.env.PREVIA_LOCAL === '1';
+
+function urlDePrevia(texto, base) {
+  let u; try { u = new URL(texto, base); } catch { return null; }
+  if ((u.protocol !== 'https:' && u.protocol !== 'http:') || u.username || u.password) return null;
+  if (u.href.length > 2000) return null;
+  if (PREVIA_LOCAL) return u;
+  if (u.port) return null;   // URL drops the port when it is the default one
+  const host = u.hostname.replace(/^\[|\]$/g, '');
+  return net.isIP(host) && !ipPublico(host) ? null : u;   // IPs never go through `lookup`
+}
+
+const TEMPO_DE_PREVIA_MS = 6000;
+/// Resolves to `{ url, tipo, buf }` or `null`. `cortar`: past the limit, keep
+/// what came (a page's <head>) instead of giving up (a truncated image).
+async function abrePagina(url, teto, cortar) {
+  const prazo = Date.now() + TEMPO_DE_PREVIA_MS;
+  for (let salto = 0; url && salto < 5; salto++) {
+    const r = await new Promise((resolve) => {
+      const req = (url.protocol === 'https:' ? https : http).get(url, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; LinkPreview/1.0)',
+          Accept: 'text/html,image/*;q=0.9,*/*;q=0.5', 'Accept-Encoding': 'identity', 'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.7'
+        },
+        agent: false,
+        ...(PREVIA_LOCAL ? {} : { lookup: buscaIpPublico })
+      }, (resp) => {
+        if ([301, 302, 303, 307, 308].includes(resp.statusCode) && resp.headers.location) {
+          req.destroy();
+          resolve({ vai: resp.headers.location });
+          return;
+        }
+        const codificado = resp.headers['content-encoding'] && resp.headers['content-encoding'] !== 'identity';
+        if (resp.statusCode !== 200 || codificado) { req.destroy(); resolve(null); return; }
+        const partes = [];
+        let total = 0;
+        const fim = () => resolve({ url, tipo: String(resp.headers['content-type'] || '').toLowerCase(), buf: Buffer.concat(partes) });
+        resp.on('data', (p) => {
+          total += p.length;
+          if (total > teto) { if (cortar) fim(); else resolve(null); req.destroy(); return; }
+          partes.push(p);
+        });
+        resp.on('end', fim);
+        resp.on('error', () => resolve(null));
+      });
+      const relogio = setTimeout(() => req.destroy(), Math.max(1, prazo - Date.now()));
+      req.on('error', () => resolve(null));
+      req.on('close', () => { clearTimeout(relogio); resolve(null); });
+    });
+    if (!r || !r.vai) return r;
+    url = urlDePrevia(r.vai, url);
+  }
+  return null;
+}
+
+const ENTIDADES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', ndash: '–', mdash: '—', hellip: '…', laquo: '«', raquo: '»' };
+function semEntidades(t) {
+  return t.replace(/&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|([a-z]{2,8}));/gi, (tudo, dec, hex, nome) => {
+    if (nome) return ENTIDADES[nome.toLowerCase()] || tudo;
+    const n = dec ? Number(dec) : parseInt(hex, 16);
+    return n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : '';
+  });
+}
+function textoDeHtml(t, max) {
+  // Twice: some sites (Steam) escape text that was already escaped.
+  const limpo = semEntidades(semEntidades(String(t || '').slice(0, 4000)))
+    .replace(/[\s\u0000-\u001f\u200b-\u200f\u202a-\u202e\u2066-\u2069]+/g, ' ').trim();
+  const letras = [...limpo];
+  return letras.length > max ? letras.slice(0, max - 1).join('').trimEnd() + '…' : limpo;
+}
+
+/// Reads the <meta> tags of a page. Hand-written scan: on a hostile page, a
+/// regular expression over the whole text could take minutes.
+function leMetas(html) {
+  const metas = {};
+  const minusculo = html.toLowerCase();
+  let i = 0;
+  for (let n = 0; n < 300 && (i = minusculo.indexOf('<meta', i)) >= 0; n++) {
+    let j = i + 5, aspas = '';
+    const teto = Math.min(html.length, j + 5000);
+    while (j < teto && (aspas || html[j] !== '>')) {
+      if (aspas) { if (html[j] === aspas) aspas = ''; } else if (html[j] === '"' || html[j] === "'") aspas = html[j];
+      j++;
+    }
+    const atributos = {};
+    for (const m of html.slice(i + 5, j).matchAll(/([\w:-]{1,40})\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/g)) atributos[m[1].toLowerCase()] = m[2] ?? m[3] ?? m[4];
+    const chave = (atributos.property || atributos.name || '').toLowerCase();
+    if (chave && atributos.content && !(chave in metas)) metas[chave] = atributos.content;
+    i = Math.max(j, i + 5);
+  }
+  const t = minusculo.indexOf('<title');
+  const abre = t < 0 ? -1 : html.indexOf('>', t);
+  const fecha = abre < 0 ? -1 : minusculo.indexOf('</title', abre);
+  if (fecha > 0) metas.title = html.slice(abre + 1, fecha);
+  return metas;
+}
+
+const imagensDePrevia = new Map();   // id -> image address (only what a preview announced)
+function guardaImagemDePrevia(url) {
+  const id = crypto.createHash('sha256').update(url.href).digest('hex').slice(0, 32);
+  imagensDePrevia.delete(id);
+  imagensDePrevia.set(id, url);
+  if (imagensDePrevia.size > 2000) imagensDePrevia.delete(imagensDePrevia.keys().next().value);
+  return `/api/previa/imagem/${id}`;
+}
+
+async function montaPrevia(url) {
+  const host = url.hostname.replace(/^(www|m)\./, '');
+  // YouTube answers datacenters with a consent page; its oEmbed does not.
+  if (host === 'youtu.be' || (host === 'youtube.com' && /^\/(watch|shorts\/|live\/)/.test(url.pathname))) {
+    const r = await abrePagina(new URL('https://www.youtube.com/oembed?format=json&url=' + encodeURIComponent(url.href)), 64 * 1024);
+    let v = null; try { v = JSON.parse(r.buf.toString('utf8')); } catch { return null; }
+    const capa = urlDePrevia(v.thumbnail_url || '');
+    return {
+      url: url.href, site: 'YouTube', autor: textoDeHtml(v.author_name, 80), titulo: textoDeHtml(v.title, 200), descricao: '',
+      cor: '#ff0000', imagem: capa && guardaImagemDePrevia(capa), largura: 16, altura: 9, grande: true, video: true
+    };
+  }
+  const r = await abrePagina(url, 512 * 1024, true);
+  if (!r) return null;
+  if (r.tipo.startsWith('image/')) {
+    return sniffImageMime(r.buf) ? { url: url.href, site: '', titulo: '', descricao: '', imagem: guardaImagemDePrevia(r.url), grande: true } : null;
+  }
+  if (!r.tipo.includes('html')) return null;
+  const comeco = r.buf.toString('latin1', 0, 2048);
+  const charset = (/charset=["']?([\w-]{2,30})/i.exec(r.tipo) || /charset=["']?([\w-]{2,30})/i.exec(comeco) || [])[1] || 'utf-8';
+  let html; try { html = new TextDecoder(charset).decode(r.buf); } catch { html = r.buf.toString('utf8'); }
+  const m = leMetas(html);
+  const titulo = textoDeHtml(m['og:title'] || m['twitter:title'] || m.title, 200);
+  const descricao = textoDeHtml(m['og:description'] || m['twitter:description'] || m.description, 350);
+  const fonteDaImagem = m['og:image:secure_url'] || m['og:image'] || m['og:image:url'] || m['twitter:image'] || m['twitter:image:src'];
+  const imagem = fonteDaImagem ? urlDePrevia(textoDeHtml(fonteDaImagem, 2000), r.url) : null;
+  if (!titulo && !descricao && !imagem) return null;
+  // A card saying only "X" for x.com is noise (the site hid the page).
+  const nome = titulo.toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (!descricao && !imagem && nome && host.includes(nome)) return null;
+  const lado = (v) => { const n = parseInt(v, 10); return n > 0 && n <= 20000 ? n : undefined; };
+  const video = !!(m['og:video'] || m['og:video:url'] || m['og:video:secure_url']) || String(m['og:type'] || '').startsWith('video');
+  return {
+    url: url.href, site: textoDeHtml(m['og:site_name'], 80) || host, titulo, descricao,
+    cor: /^#[0-9a-f]{6}$/i.test(m['theme-color'] || '') ? m['theme-color'].toLowerCase() : undefined,
+    imagem: imagem && guardaImagemDePrevia(imagem),
+    largura: lado(m['og:image:width']), altura: lado(m['og:image:height']),
+    grande: video || m['twitter:card'] === 'summary_large_image', video
+  };
+}
+
+const previasDeLink = new Map();   // address -> { em, promessa, achou }
+let previasAbertas = 0;
+function previaDeLink(url) {
+  const c = previasDeLink.get(url.href);
+  if (c && Date.now() - c.em < (c.achou === false ? 10 : 6 * 60) * 60 * 1000) return c.promessa;
+  if (previasAbertas >= 8) return null;
+  previasAbertas++;
+  const nova = { em: Date.now(), achou: undefined };
+  nova.promessa = montaPrevia(url).catch(() => null).then((p) => { previasAbertas--; nova.achou = !!p; return p; });
+  previasDeLink.delete(url.href);
+  previasDeLink.set(url.href, nova);
+  if (previasDeLink.size > 1000) previasDeLink.delete(previasDeLink.keys().next().value);
+  return nova.promessa;
+}
+
+const pedidosDePrevia = new Map();   // uid -> { desde, n }
+function podePedirPrevia(uid) {
+  const agora = Date.now();
+  const p = pedidosDePrevia.get(uid);
+  if (!p || agora - p.desde > 60000) { pedidosDePrevia.set(uid, { desde: agora, n: 1 }); return true; }
+  return ++p.n <= 120;
+}
+
 const buscasDeJogo = new Map();   // termo -> { em, resultados }
 async function buscaJogos(termo) {
   const c = buscasDeJogo.get(termo);
@@ -896,10 +1209,11 @@ function buscaGif(termo) {
           // `downsized` em vez de `original`: o original do Giphy passa de
           // 5MB com facilidade, e quem paga o download é cada pessoa da sala.
           const url = limpaUrlDeGif((im.downsized && im.downsized.url) || (im.original && im.original.url));
-          const previa = limpaUrlDeGif((im.fixed_height_small && im.fixed_height_small.url)
-            || (im.fixed_height && im.fixed_height.url) || url);
+          // 200 px wide and few frames: many of them move on the screen at once.
+          const p = [im.fixed_width_downsampled, im.fixed_height_small, im.fixed_height].find(x => x?.url) || {};
+          const previa = limpaUrlDeGif(p.url || url);
           if (!url || !previa) return null;
-          return { url, previa, descricao: String(r.title || 'GIF').slice(0, 80) };
+          return { url, previa, w: Number(p.width) || 0, h: Number(p.height) || 0, descricao: String(r.title || 'GIF').slice(0, 80) };
         }).filter(Boolean);
         buscasDeGif.set(termo, { em: Date.now(), resultados });
         // O cache é conveniência, não banco: não pode crescer sem fim.
@@ -910,6 +1224,21 @@ function buscaGif(termo) {
     req.on('timeout', () => { req.destroy(); resolve(null); });
     req.on('error', () => resolve(null));
   });
+}
+
+// The blocks the picker opens with: each one is a search, drawn over its first
+// GIF. One search per block and day.
+const GIF_BLOCKS = ['oi', 'kkkk', 'amor', 'feliz aniversário', 'dançando', 'triste', 'obrigado', 'boa noite'];
+let gifBlocks = { at: 0, list: [] };
+async function getGifBlocks() {
+  if (Date.now() - gifBlocks.at > 24 * 3600 * 1000) {
+    const found = await Promise.all(GIF_BLOCKS.map(buscaGif));
+    const list = GIF_BLOCKS.map((nome, i) => ({ nome, previa: found[i]?.[0]?.previa })).filter(b => b.previa);
+    // Giphy did not answer: the next one to ask tries again.
+    if (list.length < GIF_BLOCKS.length) return list;
+    gifBlocks = { at: Date.now(), list };
+  }
+  return gifBlocks.list;
 }
 
 // --- ICE (STUN/TURN) ---
@@ -924,8 +1253,32 @@ function buscaGif(termo) {
 // mesmo servidor respondia normalmente quando testado fora do Chromium. Com o
 // IP literal, a negociação ICE deixa de depender de DNS.
 const TURN_HOST = process.env.TURN_HOST || 'meuteamspeak6.duckdns.org';
-const TURN_USER = process.env.TURN_USER || 'ts6user';
-const TURN_PASS = process.env.TURN_PASS || 'MinhaSenhaForte123!@';
+// The coturn secret (`use-auth-secret`) stays on this machine: the apps get a
+// name with an expiry date and its signature, never something that lasts.
+const TURN_FILE = path.join(__dirname, '.turn.json');
+let turnSecret = process.env.TURN_SECRET || null;
+if (!turnSecret) {
+  try { turnSecret = JSON.parse(fs.readFileSync(TURN_FILE, 'utf8')).secret || null; } catch { /* only STUN */ }
+}
+if (!turnSecret) console.log('.turn.json missing: calls without a relay.');
+// The app reads the list once per conversation opened, so it must outlast one
+// left open for days.
+const TURN_CREDENTIAL_S = 7 * 24 * 3600;
+
+function turnCredential() {
+  const username = String(Math.floor(Date.now() / 1000) + TURN_CREDENTIAL_S);
+  return { username, credential: crypto.createHmac('sha1', turnSecret).update(username).digest('base64') };
+}
+
+// Apps up to 0.3.1 ask without the session cookie, but always with their
+// socket already open: the address of somebody logged in is enough for them.
+function canUseTurn(req) {
+  const { session } = parseCookies(req);
+  if (session && sessions.has(session)) return true;
+  const ip = ipDoPedido(req);
+  return [...wss.clients].some(c => c.loggedIp === ip);
+}
+
 const ICE_CACHE_TTL_MS = 10 * 60 * 1000;
 let iceCache = { at: 0, servers: null };
 
@@ -960,35 +1313,49 @@ function probeTcp(host, port, timeoutMs = 1500) {
   });
 }
 
-async function getIceServers() {
-  if (iceCache.servers && Date.now() - iceCache.at < ICE_CACHE_TTL_MS) return iceCache.servers;
+// Opening a conversation waits for this answer, so nobody waits for the DNS or
+// for the port test: an old list is served while the new one is made.
+let iceRefresh = null;
+function getIceServers() {
+  if (!iceCache.servers || Date.now() - iceCache.at >= ICE_CACHE_TTL_MS) {
+    iceRefresh ||= makeIceServers().finally(() => { iceRefresh = null; });
+  }
+  return iceCache.servers || iceRefresh;
+}
 
-  let ip = null;
+const iceDns = new dns.Resolver({ timeout: 1500, tries: 1 });
+let lastTurnIp = null;
+let turnsWarned = false;
+setInterval(getIceServers, ICE_CACHE_TTL_MS).unref();   // so the list served is never old
+
+async function makeIceServers() {
+  let ip = lastTurnIp;
   try {
-    const addrs = await dns.resolve4(TURN_HOST);
-    ip = addrs && addrs[0] ? addrs[0] : null;
-  } catch { /* sem DNS aqui: cai pro hostname mesmo, abaixo */ }
+    const addrs = await iceDns.resolve4(TURN_HOST);
+    ip = lastTurnIp = addrs[0] || ip;
+  } catch { /* sem DNS aqui: o último IP conhecido, ou o hostname mesmo, abaixo */ }
 
-  const cred = { username: TURN_USER, credential: TURN_PASS };
+  const cred = turnSecret && turnCredential();
   const servers = [];
 
   if (ip) {
     // IP literal primeiro: é o caminho que funciona mesmo com o DNS do
     // cliente quebrado (o caso do Electron com NetBird).
     servers.push({ urls: [`stun:${ip}:3478`] });
-    servers.push({ urls: [`turn:${ip}:3478?transport=udp`, `turn:${ip}:3478?transport=tcp`], ...cred });
+    if (cred) servers.push({ urls: [`turn:${ip}:3478?transport=udp`, `turn:${ip}:3478?transport=tcp`], ...cred });
   }
 
   // Hostname como reserva, pra quem tem DNS normal (navegador comum).
   servers.push({ urls: [`stun:${TURN_HOST}:3478`] });
-  servers.push({ urls: [`turn:${TURN_HOST}:3478?transport=udp`, `turn:${TURN_HOST}:3478?transport=tcp`], ...cred });
+  if (cred) servers.push({ urls: [`turn:${TURN_HOST}:3478?transport=udp`, `turn:${TURN_HOST}:3478?transport=tcp`], ...cred });
 
   // TURNS obrigatoriamente pelo hostname, não por IP: o cliente valida o
   // certificado TLS contra o nome. Por isso ele entra depois das entradas
   // com IP literal, que são as que funcionam mesmo com DNS quebrado.
-  if (ip && await probeTcp(ip, 5349)) {
+  if (cred && ip && await probeTcp(ip, 5349)) {
     servers.push({ urls: [`turns:${TURN_HOST}:5349?transport=tcp`], ...cred });
-  } else {
+  } else if (!turnsWarned) {
+    turnsWarned = true;
     console.warn('TURNS (5349) inalcançável de fora — falta liberar a porta na Security List da Oracle. ' +
       'Seguindo só com TURN na 3478.');
   }
@@ -1427,7 +1794,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(session
       ? { loggedIn: true, gifAtivo: !!chaveDeGif, name: session.name, avatar, tipo: session.tipo || 'discord',
-          usuario: session.usuario || null,
+          usuario: session.usuario || null, uid: uidDaSessao(session),
           // Mesma razão do avatar: a URL do banner é resolvida agora, senão
           // trocar a imagem só apareceria depois de deslogar e entrar de novo.
           bannerUrl: bannerUrlDaConta(conta),
@@ -1606,7 +1973,8 @@ const server = http.createServer(async (req, res) => {
       || url.pathname.startsWith('/api/convites/')
       || url.pathname === '/api/favoritos' || url.pathname.startsWith('/api/favoritos/')
       || url.pathname === '/api/arquivo' || url.pathname.startsWith('/api/arquivo/')
-      || url.pathname === '/api/wordle' || url.pathname.startsWith('/api/wordle/')) {
+      || url.pathname === '/api/wordle' || url.pathname.startsWith('/api/wordle/')
+      || url.pathname.startsWith('/api/xadrez/')) {
     const cookies = parseCookies(req);
     const session = cookies.session && sessions.get(cookies.session);
     if (!session) { responde(res, 401, { erro: 'Entre na sua conta primeiro.' }); return; }
@@ -1645,6 +2013,12 @@ const server = http.createServer(async (req, res) => {
       if (!wordleRespostas.length) { responde(res, 503, { erro: 'Wordle indisponível neste servidor.' }); return; }
       const dia = url.searchParams.get('dia') || wordleChaveAtual();
       if (!wordleChaveValida(dia)) { responde(res, 400, { erro: 'Rodada do Wordle inválida.' }); return; }
+      // Opening the board of the current round puts the person in the group card.
+      if (url.searchParams.get('abrir') === '1' && dia === wordleChaveAtual() && !(wordleDados.dias[dia] || {})[meuUid]) {
+        (wordleDados.dias[dia] = wordleDados.dias[dia] || {})[meuUid] = { tentativas: [], fim: null, ts: Date.now() };
+        saveWordle();
+        avisaWordle(meuUid, dia);
+      }
       responde(res, 200, wordleEstadoDe(meuUid, dia));
       return;
     }
@@ -1692,7 +2066,7 @@ const server = http.createServer(async (req, res) => {
             uid: 'app:wordle',
             name: 'Wordle',
             app: 'wordle',
-            wordle: { dia: novaChave, numero: wordleNumero(diaBase), rodada: novaRodada },
+            wordle: { dia: novaChave, numero: wordleNumero(diaBase), rodada: novaRodada, por: { uid: meuUid, name: session.name } },
             iniciadoPor: session.name,
             ts
           };
@@ -1719,19 +2093,13 @@ const server = http.createServer(async (req, res) => {
       if (!/^[a-z]{5}$/.test(palavra)) { responde(res, 400, { codigo: 'curta', erro: 'Not enough letters' }); return; }
       if (!wordleTodas.includes(palavra)) { responde(res, 400, { codigo: 'invalida', erro: 'Not in word list' }); return; }
       reg.tentativas.push(palavra);
+      reg.ts = Date.now();
       const resposta = wordlePalavraDoDia(dia);
       if (palavra === resposta) reg.fim = 'ganhou';
       else if (reg.tentativas.length >= WORDLE_TENTATIVAS) reg.fim = 'perdeu';
       saveWordle();
       responde(res, 200, wordleEstadoDe(meuUid, dia));
-      // Quem está com um grupo da pessoa aberto recarrega a grade da mensagem
-      // (só o dia vai junto; as cores vêm pelo GET, que confere o membro).
-      const avisoGrade = JSON.stringify({ type: 'wordle-grupo', dia });
-      for (const c of conversasDe(meuUid)) {
-        if (c.tipo !== 'grupo') continue;
-        const sala = rooms.get(c.id);
-        if (sala) for (const [, peer] of sala) safeSend(peer.ws, avisoGrade);
-      }
+      avisaWordle(meuUid, dia);
       return;
     }
     const mw = url.pathname.match(/^\/api\/conversas\/([^/]+)\/wordle$/);
@@ -1745,17 +2113,52 @@ const server = http.createServer(async (req, res) => {
       if (req.method === 'GET') { responde(res, 200, wordleDoGrupo(c, dia)); return; }
       if (req.method === 'POST') {
         // Uma mensagem de "app" por conversa e por rodada/dia.
-        const jaTem = readRoomEntries(c.id).slice(-200).find(e => e.app === 'wordle' && e.wordle && String(e.wordle.dia) === String(dia));
+        const jaTem = readRoomLines(c.id).slice(-200).map(decodeEntry).filter(Boolean).find(e => e.app === 'wordle' && e.wordle && String(e.wordle.dia) === String(dia));
         if (jaTem) { responde(res, 200, { ok: true, id: entryId(jaTem), existia: true }); return; }
         const ts = Date.now();
         const entrada = { id: crypto.randomBytes(6).toString('hex'), uid: 'app:wordle', name: 'Wordle', app: 'wordle',
-          wordle: { dia, numero: wordleNumero(dia) }, iniciadoPor: session.name, ts };
+          wordle: { dia, numero: wordleNumero(dia), por: { uid: meuUid, name: session.name } }, iniciadoPor: session.name, ts };
         appendMessage(c.id, entrada);
         const pub = JSON.stringify({ type: 'chat', id: entrada.id, uid: entrada.uid, name: 'Wordle', app: 'wordle', wordle: entrada.wordle, ts });
         const sala = rooms.get(c.id);
         if (sala) for (const [, peer] of sala) safeSend(peer.ws, pub);
         avisaUids(c.membros, { type: 'mensagem', conversa: c.id, autor: 'Wordle', previa: `${session.name} está jogando Wordle`, ts });
         responde(res, 200, { ok: true, id: entrada.id, existia: false });
+        return;
+      }
+    }
+
+    // --- Chess ---------------------------------------------------------------
+    const mx = url.pathname.match(/^\/api\/conversas\/([^/]+)\/xadrez$/);
+    if (mx && req.method === 'GET') {
+      const c = conversaPorId(decodeURIComponent(mx[1]));
+      if (!c || !ehMembro(c, meuUid)) { responde(res, 404, { erro: 'Conversa não encontrada.' }); return; }
+      responde(res, 200, { partidas: partidasDaConversa(c).map(partidaParaCliente) });
+      return;
+    }
+    if (mx && req.method === 'POST') {
+      const c = conversaPorId(decodeURIComponent(mx[1]));
+      if (!c || !ehMembro(c, meuUid)) { responde(res, 404, { erro: 'Conversa não encontrada.' }); return; }
+      if (!Chess) { responde(res, 503, { erro: 'Xadrez indisponível neste servidor.' }); return; }
+      const corpo = await leJsonDoCorpo(req, 1024);
+      const p = corpo && novaPartida(c, meuUid, corpo);
+      if (!p) { responde(res, 400, { erro: 'Partida inválida.' }); return; }
+      if (p.erro) { responde(res, 429, { erro: p.erro }); return; }
+      publicaPartida(c, p, meuUid, session.name);
+      responde(res, 200, { partida: partidaParaCliente(p) });
+      return;
+    }
+    const mp = url.pathname.match(/^\/api\/xadrez\/([0-9a-f]{16})$/);
+    if (mp) {
+      const p = xadrez.partidas[mp[1]];
+      const c = p && conversaPorId(p.conversa);
+      if (!c || !ehMembro(c, meuUid)) { responde(res, 404, { erro: 'Partida não encontrada.' }); return; }
+      if (req.method === 'GET') { responde(res, 200, { partida: partidaParaCliente(p) }); return; }
+      if (req.method === 'POST') {
+        const corpo = await leJsonDoCorpo(req, 1024);
+        const erro = corpo ? agePartida(c, p, meuUid, session.name, corpo) : 'Pedido inválido.';
+        if (erro) { responde(res, 409, { erro, partida: partidaParaCliente(p) }); return; }
+        responde(res, 200, { partida: partidaParaCliente(p) });
         return;
       }
     }
@@ -1774,7 +2177,7 @@ const server = http.createServer(async (req, res) => {
       const c = conversaPorId(typeof corpo?.conversa === 'string' ? corpo.conversa : '');
       if (!c || !ehMembro(c, meuUid)) { responde(res, 404, { erro: 'Conversa não encontrada.' }); return; }
       const alvo = typeof corpo?.mensagem === 'string' ? corpo.mensagem : '';
-      const e = readRoomEntries(c.id).find(x => !x.sys && entryId(x) === alvo);
+      const e = [findEntry(c.id, alvo)?.entry].find(x => x && !x.sys);
       if (!e) { responde(res, 404, { erro: 'Mensagem não encontrada.' }); return; }
       const lista = favoritos.get(meuUid) || [];
       if (!lista.some(f => f.conversa === c.id && f.id === alvo)) {
@@ -1795,6 +2198,31 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    // --- Older messages and search ---------------------------------------
+    const mm = url.pathname.match(/^\/api\/conversas\/([^/]+)\/mensagens$/);
+    if (mm && req.method === 'GET') {
+      const c = conversaPorId(decodeURIComponent(mm[1]));
+      if (!c || !ehMembro(c, meuUid)) { responde(res, 404, { erro: 'Conversa não encontrada.' }); return; }
+      const q = nome => (url.searchParams.get(nome) || '').trim().slice(0, 100);
+      const r = olderMessages(c.id, { before: q('antes'), since: q('desde'), term: q('busca'), oldest: q('ordem') === 'antigas', members: c.membros });
+      if (!r) { responde(res, 404, { erro: 'Mensagem não encontrada.' }); return; }
+      responde(res, 200, { mensagens: r.messages, mais: r.more });
+      return;
+    }
+
+    // --- Pinned messages, the last one pinned first ----------------------
+    const mpin = url.pathname.match(/^\/api\/conversas\/([^/]+)\/fixadas$/);
+    if (mpin && req.method === 'GET') {
+      const c = conversaPorId(decodeURIComponent(mpin[1]));
+      if (!c || !ehMembro(c, meuUid)) { responde(res, 404, { erro: 'Conversa não encontrada.' }); return; }
+      const ordem = new Map((c.fixadas || []).map((f, i) => [f.id, i]));
+      const achadas = ordem.size
+        ? readRoomLines(c.id).map(decodeEntry).filter(e => e && ordem.has(entryId(e))) : [];
+      achadas.sort((a, b) => ordem.get(entryId(a)) - ordem.get(entryId(b)));
+      responde(res, 200, { mensagens: entriesPayload(achadas), mais: false });
+      return;
+    }
+
     // --- Encaminhar mensagem ---------------------------------------------
     // O servidor copia a mensagem do histórico de origem (o cliente só diz
     // qual): ninguém forja "encaminhada" de outra pessoa. Texto, imagem ou GIF;
@@ -1807,31 +2235,42 @@ const server = http.createServer(async (req, res) => {
       if (!destino || !ehMembro(destino, meuUid)) { responde(res, 404, { erro: 'Conversa não encontrada.' }); return; }
       if (!origem || !ehMembro(origem, meuUid)) { responde(res, 404, { erro: 'Mensagem não encontrada.' }); return; }
       const alvoId = typeof corpo?.mensagem === 'string' ? corpo.mensagem : '';
-      const orig = readRoomEntries(origem.id).find(e => !e.sys && entryId(e) === alvoId);
+      const orig = [findEntry(origem.id, alvoId)?.entry].find(e => e && !e.sys);
       if (!orig) { responde(res, 404, { erro: 'Mensagem não encontrada.' }); return; }
       if (orig.enquete) { responde(res, 400, { erro: 'Enquetes não podem ser encaminhadas.' }); return; }
-      if (!orig.text && !orig.imageId && !orig.gif) { responde(res, 400, { erro: 'Nada para encaminhar.' }); return; }
+      if (!orig.text && !orig.imageId && !orig.gif && !orig.arquivo) { responde(res, 400, { erro: 'Nada para encaminhar.' }); return; }
       let imageId = null;
       if (orig.imageId) {
         const buf = loadImage(orig.imageId);
         if (buf) imageId = saveImage(buf);   // cópia: apagar a original não some com esta
+      }
+      let arquivo;
+      if (orig.arquivo) {
+        // A second name for the same bytes: it takes no space, and deleting one
+        // message leaves the file of the other.
+        const novo = crypto.randomBytes(16).toString('hex');
+        try {
+          fs.mkdirSync(dirDeArquivos(destino.id), { recursive: true });
+          fs.linkSync(path.join(dirDeArquivos(origem.id), orig.arquivo.id), path.join(dirDeArquivos(destino.id), novo));
+        } catch { responde(res, 404, { erro: 'O arquivo não existe mais.' }); return; }
+        arquivo = { ...orig.arquivo, id: novo };
       }
       const ts = Date.now();
       const id = crypto.randomBytes(6).toString('hex');
       // Quem foi o autor original: o nome fica gravado (a conta pode mudar de nome).
       const fwd = { nome: String(orig.name || '').slice(0, 64), uid: orig.uid || undefined, ts: orig.ts || undefined };
       const entrada = { id, from: undefined, uid: meuUid, name: session.name, text: orig.text || undefined,
-        imageId: imageId || undefined, imageMime: imageId ? orig.imageMime : undefined, gif: orig.gif || undefined, fwd, ts };
+        imageId: imageId || undefined, imageMime: imageId ? orig.imageMime : undefined, gif: orig.gif || undefined, arquivo, fwd, ts };
       appendMessage(destino.id, entrada);
       const publica = e => {
-        const out = { type: 'chat', id: e.id, uid: e.uid, name: e.name, text: e.text, gif: e.gif, fwd: e.fwd, ts: e.ts };
+        const out = { type: 'chat', id: e.id, uid: e.uid, name: e.name, text: e.text, gif: e.gif, arquivo: e.arquivo, fwd: e.fwd, ts: e.ts };
         if (e.imageId) { const b = loadImage(e.imageId); if (b) out.image = { mime: e.imageMime, data: b.toString('base64') }; }
         return JSON.stringify(out);
       };
       const sala = rooms.get(destino.id);
       const pub = publica(entrada);
       if (sala) for (const [, peer] of sala) safeSend(peer.ws, pub);
-      const previaFwd = entrada.text ? entrada.text.replace(/\s+/g, ' ').slice(0, 80) : (imageId ? '[imagem]' : '[GIF]');
+      const previaFwd = entrada.text ? entrada.text.replace(/\s+/g, ' ').slice(0, 80) : (imageId ? '[imagem]' : (arquivo ? '[arquivo]' : '[GIF]'));
       avisaUids(destino.membros, { type: 'mensagem', conversa: destino.id, autor: session.name, uid: meuUid, previa: previaFwd, ts });
       // Mensagem opcional, depois, como texto comum.
       const extra = typeof corpo?.extra === 'string' ? corpo.extra.slice(0, 2000).replace(/\n{3,}/g, '\n\n').trim() : '';
@@ -1875,6 +2314,7 @@ const server = http.createServer(async (req, res) => {
       if (req.method === 'POST') {
         if (!ehMembro(alvo, meuUid)) {
           alvo.membros.push(meuUid);
+          marcaLida(meuUid, alvo.id);   // what was there before is not news
           saveConversas();
           registraSistema(alvo, 'grupo', `${session.name} entrou pelo link de convite.`);
           // Quem entrou recebe `conversa-nova`; os de antes, `conversa-mudou`.
@@ -1933,6 +2373,35 @@ const server = http.createServer(async (req, res) => {
       req.pipe(saida);
       return;
     }
+    // Posts an uploaded file as a message. The app sends it from here and not
+    // through the call's connection: by the time a big file finishes, the
+    // person may have closed that conversation.
+    const envio = url.pathname.match(/^\/api\/arquivo\/([^/]+)\/([0-9a-f]{32})\/enviar$/);
+    if (envio && req.method === 'POST') {
+      const conv = conversaPorId(decodeURIComponent(envio[1]));
+      const corpo = await leJsonDoCorpo(req);
+      const p = arquivosPendentes.get(envio[2]);
+      if (!conv || !ehMembro(conv, meuUid) || !p || p.uid !== meuUid || p.conversa !== conv.id) {
+        responde(res, 404, { erro: 'Arquivo não encontrado.' });
+        return;
+      }
+      arquivosPendentes.delete(envio[2]);
+      const texto = typeof corpo?.texto === 'string' ? corpo.texto.slice(0, 2000).replace(/\n{3,}/g, '\n\n').trim() : '';
+      const sala = rooms.get(conv.id) || new Map();
+      const mencao = achaMencoes(texto, sala);
+      const e = { id: crypto.randomBytes(6).toString('hex'), uid: meuUid, name: session.name, text: texto || undefined,
+        arquivo: { id: envio[2], nome: p.nome, tam: p.tam }, ts: Date.now(),
+        mentions: mencao.nomes.length ? mencao.nomes : undefined,
+        mentionUids: mencao.uids.length ? mencao.uids : undefined };
+      appendMessage(conv.id, e);
+      marcaLida(meuUid, conv.id);
+      const pub = JSON.stringify({ type: 'chat', ...e });
+      for (const [, peer] of sala) safeSend(peer.ws, pub);
+      const previa = texto ? texto.replace(/\s+/g, ' ').slice(0, 300) : '[arquivo]';
+      avisaUids(conv.membros, { type: 'mensagem', conversa: conv.id, autor: session.name, uid: meuUid, previa, ts: e.ts });
+      responde(res, 200, { ok: true });
+      return;
+    }
     const ma = url.pathname.match(/^\/api\/arquivo\/([^/]+)\/([0-9a-f]{32})$/);
     if (ma && req.method === 'GET') {
       const conv = conversaPorId(decodeURIComponent(ma[1]));
@@ -1968,6 +2437,7 @@ const server = http.createServer(async (req, res) => {
         for (const [id, p] of arquivosPendentes) if (p.conversa === c.id) arquivosPendentes.delete(id);
         try { fs.rmSync(dirDeArquivos(c.id), { recursive: true, force: true }); } catch { /* sem pasta */ }
         writeRoomEntries(c.id, []);
+        for (const p of Object.values(xadrez.partidas)) if (p.conversa === c.id) apagaPartida(p);
         for (const u of membros) expulsaDaConversa(c.id, u);
         conversas.delete(c.id);
         saveConversas();
@@ -2040,6 +2510,7 @@ const server = http.createServer(async (req, res) => {
         if (novos.some(u => !contaPorUid(u))) { responde(res, 404, { erro: 'Alguém da lista não existe.' }); return; }
         if (novos.some(u => !ehAmigo(meuUid, u))) { responde(res, 403, { erro: 'Só dá para adicionar seus amigos.' }); return; }
         c.membros.push(...novos);
+        for (const u of novos) marcaLida(u, c.id);
         saveConversas();
         const nomes = novos.map(u => contaPorUid(u)?.nome).filter(Boolean).join(', ');
         registraSistema(c, 'grupo', `${session.name} adicionou ${nomes}.`);
@@ -2112,7 +2583,7 @@ const server = http.createServer(async (req, res) => {
       const dir = path.join(__dirname, 'diagnosticos');
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       const quem = uid.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 60);
-      const versao = String(req.headers['x-lincast-versao'] || '?').replace(/[^0-9a-zA-Z._-]/g, '').slice(0, 20);
+      const versao = String(req.headers['x-linchat-versao'] || req.headers['x-lincast-versao'] || '?').replace(/[^0-9a-zA-Z._-]/g, '').slice(0, 20);
       const nome = `${quem}-${new Date().toISOString().replace(/[:.]/g, '-')}-v${versao}.log`;
       fs.writeFileSync(path.join(dir, nome), Buffer.concat(partes), { mode: 0o600 });
       const meus = fs.readdirSync(dir).filter(f => f.startsWith(quem + '-')).sort();
@@ -2175,6 +2646,7 @@ const server = http.createServer(async (req, res) => {
         removePedido(uidAlvo, meuUid);
         criaAmizade(meuUid, uidAlvo);
         saveAmizades();
+        avisaAmizade(uidAlvo, 'aceita', meuUid);
         responde(res, 200, { ok: true, viraramAmigos: true });
         return;
       }
@@ -2188,6 +2660,7 @@ const server = http.createServer(async (req, res) => {
       }
       pedidos.push({ de: meuUid, para: uidAlvo, ts: Date.now() });
       saveAmizades();
+      avisaAmizade(uidAlvo, 'pedido', meuUid);
       responde(res, 200, { ok: true });
       return;
     }
@@ -2199,6 +2672,7 @@ const server = http.createServer(async (req, res) => {
       removePedido(deUid, meuUid);
       if (corpo.aceita) criaAmizade(meuUid, deUid);
       saveAmizades();
+      avisaAmizade(deUid, corpo.aceita ? 'aceita' : 'mudou', meuUid);
       responde(res, 200, { ok: true });
       return;
     }
@@ -2206,12 +2680,15 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/api/amigos/remover' && req.method === 'POST') {
       const corpo = await leJsonDoCorpo(req);
       const outro = typeof corpo?.uid === 'string' ? corpo.uid : '';
+      // Só avisa quem tinha relação: o `uid` vem do cliente.
+      const havia = ehAmigo(meuUid, outro) || achaPedido(meuUid, outro) >= 0 || achaPedido(outro, meuUid) >= 0;
       desfazAmizade(meuUid, outro);
       // Some com o pedido nos dois sentidos junto: remover alguém e continuar
       // com um pedido pendente pra mesma pessoa é estado sem sentido.
       removePedido(meuUid, outro);
       removePedido(outro, meuUid);
       saveAmizades();
+      if (havia) avisaAmizade(outro, 'mudou', meuUid);
       responde(res, 200, { ok: true });
       return;
     }
@@ -2221,6 +2698,30 @@ const server = http.createServer(async (req, res) => {
   }
 
   // --- Jogos do perfil ------------------------------------------------------
+  if ((url.pathname === '/api/previa' || url.pathname.startsWith('/api/previa/imagem/')) && req.method === 'GET') {
+    const cookies = parseCookies(req);
+    const session = cookies.session && sessions.get(cookies.session);
+    const uid = session && session.tipo === 'local' ? uidDaSessao(session) : null;
+    if (!uid) { responde(res, 401, { erro: 'Entre na sua conta primeiro.' }); return; }
+    if (!podePedirPrevia(uid)) { responde(res, 429, { erro: 'Muitos links de uma vez.' }); return; }
+    if (url.pathname === '/api/previa') {
+      const alvo = urlDePrevia(url.searchParams.get('url') || '');
+      const previa = alvo ? previaDeLink(alvo) : Promise.resolve(null);
+      if (!previa) { responde(res, 429, { erro: 'Muitos links de uma vez.' }); return; }
+      responde(res, 200, { previa: await previa });
+      return;
+    }
+    const imagem = imagensDePrevia.get(url.pathname.slice('/api/previa/imagem/'.length));
+    if (!imagem) { responde(res, 404, { erro: 'Sem imagem.' }); return; }
+    if (previasAbertas >= 8) { responde(res, 429, { erro: 'Muitos links de uma vez.' }); return; }
+    previasAbertas++;
+    const r = await abrePagina(imagem, 5 * 1024 * 1024).finally(() => { previasAbertas--; });
+    const mime = r && sniffImageMime(r.buf);
+    if (!mime) { responde(res, 404, { erro: 'Sem imagem.' }); return; }
+    res.writeHead(200, { 'Content-Type': mime, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, max-age=604800' });
+    res.end(r.buf);
+    return;
+  }
   if (url.pathname === '/api/jogos/busca' && req.method === 'GET') {
     const cookies = parseCookies(req);
     const session = cookies.session && sessions.get(cookies.session);
@@ -2339,10 +2840,11 @@ const server = http.createServer(async (req, res) => {
 
   // Busca de GIF. Atrás de sessão: a cota é da conta de quem hospeda, e não há
   // motivo pra um estranho gastar ela.
-  if (url.pathname === '/api/gif' && req.method === 'GET') {
+  if ((url.pathname === '/api/gif' || url.pathname === '/api/gif/blocos') && req.method === 'GET') {
     const cookies = parseCookies(req);
     if (!cookies.session || !sessions.get(cookies.session)) { responde(res, 401, { erro: 'Entre primeiro.' }); return; }
     if (!chaveDeGif) { responde(res, 503, { erro: 'Busca de GIF não configurada no servidor.' }); return; }
+    if (url.pathname === '/api/gif/blocos') { responde(res, 200, { blocos: await getGifBlocks() }); return; }
     const termo = (url.searchParams.get('q') || '').trim().slice(0, 80);
     const resultados = await buscaGif(termo);
     if (!resultados) { responde(res, 502, { erro: 'O provedor de GIF não respondeu. Tente de novo.' }); return; }
@@ -2350,12 +2852,11 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // Sem checagem de sessão de propósito: o cliente precisa disso antes mesmo
-  // de entrar numa sala, e as credenciais do TURN já estavam públicas dentro
-  // do index.html até agora — não é um segredo novo sendo exposto aqui.
+  // The relay only for who is logged in; STUN for anyone.
   if (url.pathname === '/api/ice-config') {
     res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-    res.end(JSON.stringify({ iceServers: await getIceServers() }));
+    const all = await getIceServers();
+    res.end(JSON.stringify({ iceServers: canUseTurn(req) ? all : all.filter(s => !s.credential) }));
     return;
   }
 
@@ -2486,9 +2987,19 @@ const roomSecrets = new Map(); // nome_da_sala -> { salt, hash, owner }
 // é efêmero morre junto.
 const roomOwners = new Map();  // nome_da_sala -> { uid, nome } do dono
 
-// Mensagem fixada da sala. Vive só enquanto a sala existe — é atalho pra "o
-// link do servidor de hoje", não arquivo.
-const roomPins = new Map();    // nome_da_sala -> { id, name, text, by, ts }
+// Pinned messages belong to the conversation (`fixadas`, saved with it):
+// [{ id, name, text, by, ts }], the last one pinned first. `pinned` is the only
+// one that apps up to 0.3.1 know.
+const MAX_FIXADAS = 50;
+function pinsPayload(c) {
+  const fixadas = c?.fixadas || [];
+  return JSON.stringify({ type: 'chat-pin', pinned: fixadas[0] || null, ids: fixadas.map(f => f.id) });
+}
+function mudaFixadas(c, fixadas) {
+  c.fixadas = fixadas.slice(0, MAX_FIXADAS);
+  saveConversas();
+  for (const [, peer] of rooms.get(c.id) || []) safeSend(peer.ws, pinsPayload(c));
+}
 
 // Expulsão vale por um tempo, senão a pessoa volta no segundo seguinte e o
 // botão não serve pra nada. Como o resto do estado de moderação, morre com a
@@ -3261,9 +3772,11 @@ function cartaoDaConta(conta, quemPergunta) {
   // jogando nada continua estando ali, e concluir "offline" disso apagava o
   // status escolhido à mão — justamente o de quem põe "não perturbe" pra
   // trabalhar em paz. Ver `foiVistoAgora`.
-  const emChamada = [...rooms.values()].some(sala =>
-    [...sala.values()].some(peer => peer.uid === uid));
-  const vivo = !invisivelParaQuem && (emChamada || foiVistoAgora(chave));
+  const conexoes = [...rooms.values()].flatMap(sala =>
+    [...sala.values()].filter(peer => peer.uid === uid));
+  // Reading a conversation also joins its room, as a spectator: not a call.
+  const emChamada = !invisivelParaQuem && conexoes.some(peer => !peer.espectador);
+  const vivo = !invisivelParaQuem && (conexoes.length > 0 || foiVistoAgora(chave));
   return {
     uid,
     usuario: conta.usuario,
@@ -3332,6 +3845,7 @@ function loadConversas() {
         nome: typeof c.nome === 'string' ? c.nome : '',
         icone: limpaIconeDeConversa(c.icone),
         convite: typeof c.convite === 'string' && /^[0-9a-f]{48}$/.test(c.convite) ? c.convite : null,
+        fixadas: (Array.isArray(c.fixadas) ? c.fixadas : []).filter(f => f && typeof f.id === 'string'),
         criadaEm: Number(c.criadaEm) || Date.now()
       });
     }
@@ -3522,6 +4036,12 @@ function avisaAmigos(uid, evento) {
   avisaUids([...(amizades.get(uid) || [])], evento);
 }
 
+// Friend request sent, accepted, or a list that changed: without it a request
+// only showed up on the friends screen, at its next periodic load.
+function avisaAmizade(uid, caso, quemUid) {
+  avisaUids([uid], { type: 'amizade', caso, nome: nomeDeUid(quemUid) });
+}
+
 // --- Chamada e toque (v3) ------------------------------------------------
 // `ligar` toca para todos os membros que não estão na chamada. O toque dura
 // TOQUE_MS por pessoa e acaba por um destes motivos, avisado em `toque-fim`:
@@ -3639,8 +4159,8 @@ function statusVisivelDe(uid) {
 // Mensagem de sistema no histórico: salva e criptografada como as outras (vai
 // por `appendMessage`), mas com `sys` no lugar de autor — e por isso as
 // rotinas de editar, apagar, reagir, votar e fixar a recusam. Tipos fechados:
-// `chamada`, `perdida` e `grupo`.
-const TIPOS_DE_SISTEMA = new Set(['chamada', 'perdida', 'grupo']);
+// `chamada`, `perdida`, `grupo` e `fixou`.
+const TIPOS_DE_SISTEMA = new Set(['chamada', 'perdida', 'grupo', 'fixou']);
 
 function registraSistema(conversa, tipo, texto, extra) {
   if (!conversa || !TIPOS_DE_SISTEMA.has(tipo) || typeof texto !== 'string' || !texto) return;
@@ -3652,6 +4172,7 @@ function registraSistema(conversa, tipo, texto, extra) {
   if (extra && typeof extra === 'object') {
     if (typeof extra.quem === 'string') entrada.quem = extra.quem.slice(0, 64);
     if (typeof extra.duracao === 'string') entrada.duracao = extra.duracao.slice(0, 40);
+    if (typeof extra.alvo === 'string') entrada.alvo = extra.alvo;   // `fixou`: the message
     if (Array.isArray(extra.perdeu)) entrada.perdeu = extra.perdeu.filter(u => typeof u === 'string').slice(0, 200);
   }
   try {
@@ -3663,10 +4184,11 @@ function registraSistema(conversa, tipo, texto, extra) {
   // Quem está na sala vê na hora; quem está fora recebe o aviso `mensagem`
   // (com `sys`, pra o cliente atualizar a prévia sem notificar).
   const payload = JSON.stringify({ type: 'sistema', id: entrada.id, sys: tipo, texto: entrada.texto, hora: ts, ts,
-    quem: entrada.quem, duracao: entrada.duracao, perdeu: entrada.perdeu });
+    quem: entrada.quem, duracao: entrada.duracao, perdeu: entrada.perdeu, alvo: entrada.alvo });
   const sala = rooms.get(conversa.id);
   if (sala) for (const [, peer] of sala) safeSend(peer.ws, payload);
-  avisaUids(conversa.membros, { type: 'mensagem', conversa: conversa.id, sys: tipo, previa: entrada.texto, ts });
+  avisaUids(conversa.membros, uid => ({ type: 'mensagem', conversa: conversa.id, sys: tipo, previa: entrada.texto, ts,
+    conta: contaComoNaoLida(entrada, uid) || undefined }));
 }
 
 function urlDoIconeDeGrupo(c) {
@@ -3675,16 +4197,77 @@ function urlDoIconeDeGrupo(c) {
   return `/api/grupos/${encodeURIComponent(c.id)}/icone?v=${c.icone.imagemId.slice(0, 8)}`;
 }
 
-function resumoDaUltimaMensagem(conversaId) {
-  const entradas = readRoomEntries(conversaId);
-  for (let i = entradas.length - 1; i >= 0; i--) {
-    const e = entradas[i];
-    if (e.sys) return { sys: e.sys, texto: String(e.texto || '').slice(0, 80), ts: e.ts || e.hora || null };
-    const previa = e.text ? String(e.text).replace(/\s+/g, ' ').slice(0, 80)
-      : (e.imageId ? '[imagem]' : (e.arquivo ? '[arquivo]' : (e.gif ? '[GIF]' : (e.enquete ? '[enquete]' : (e.app === 'wordle' ? 'Wordle' : '')))));
-    return { autor: e.name || null, uid: e.uid || null, previa, ts: e.ts || null };
+// --- Unread messages ---------------------------------------------------------
+// `chatdata/.lidas`: { [uid]: { [conversa]: ts } }. Up to when each person has
+// read each conversation: what arrives with the app closed is still unread when
+// it opens. Someone without a record never used an app that tells what was read
+// (`comecaLidas` creates it), and has nothing unread.
+const LIDAS_FILE = path.join(CHAT_DIR, '.lidas');
+const MAX_NAO_LIDAS = 100;
+const lidas = new Map();   // uid -> { [conversa]: ts }
+let salvaLidasEm = null;
+
+function loadLidas() {
+  if (!fs.existsSync(LIDAS_FILE)) return;
+  try {
+    const d = JSON.parse(decryptBuf(fs.readFileSync(LIDAS_FILE)).toString('utf8'));
+    for (const [uid, ate] of Object.entries(d || {})) if (ate && typeof ate === 'object') lidas.set(uid, ate);
+  } catch (e) {
+    try { fs.renameSync(LIDAS_FILE, LIDAS_FILE + '.ilegivel-' + Date.now()); } catch { /* nothing to do */ }
+    console.error('Read marks unreadable, put aside:', e.message);
   }
-  return null;
+}
+
+function saveLidas() {
+  try {
+    escreveArquivoAtomico(LIDAS_FILE, encryptBuf(Buffer.from(JSON.stringify(Object.fromEntries(lidas)), 'utf8')), { mode: 0o600 });
+  } catch (e) {
+    console.error('Could not save the read marks:', e.message);
+  }
+}
+
+function marcaLida(uid, conversaId) {
+  const ate = lidas.get(uid);
+  if (!ate) return;
+  ate[conversaId] = Date.now();
+  // Someone reading a busy conversation marks every message: write in batches.
+  salvaLidasEm ||= setTimeout(() => { salvaLidasEm = null; saveLidas(); }, 1000);
+}
+
+// First time with an app that tells what was read: everything so far is.
+function comecaLidas(uid) {
+  if (lidas.has(uid)) return;
+  lidas.set(uid, {});
+  for (const c of conversasDe(uid)) marcaLida(uid, c.id);
+}
+
+// Does it count as unread for `uid`? Same rule as the app for what arrives live.
+function contaComoNaoLida(e, uid) {
+  if (e.sys) return Array.isArray(e.perdeu) && e.perdeu.includes(uid);
+  return e.uid !== uid;
+}
+
+// Last message and unread count, from the newest line: stops at what was read.
+function pontaDaConversa(conversaId, uid) {
+  const linhas = readRoomLines(conversaId);
+  const ate = lidas.get(uid);
+  const lidaAte = ate ? ate[conversaId] || 0 : Infinity;
+  let ultima = null, naoLidas = 0;
+  for (let i = linhas.length - 1; i >= 0 && naoLidas < MAX_NAO_LIDAS; i--) {
+    const e = decodeEntry(linhas[i]);
+    if (!e) continue;
+    ultima ||= resumoDaMensagem(e);
+    if ((e.ts || 0) <= lidaAte) break;
+    if (contaComoNaoLida(e, uid)) naoLidas++;
+  }
+  return { ultimaMensagem: ultima, naoLidas };
+}
+
+function resumoDaMensagem(e) {
+  if (e.sys) return { sys: e.sys, texto: String(e.texto || '').slice(0, 80), ts: e.ts || e.hora || null };
+  const previa = e.text ? String(e.text).replace(/\s+/g, ' ').slice(0, 80)
+    : (e.imageId ? '[imagem]' : (e.arquivo ? '[arquivo]' : (e.gif ? '[GIF]' : (e.enquete ? '[enquete]' : (e.app === 'wordle' ? 'Wordle' : e.app === 'xadrez' ? 'Xadrez' : '')))));
+  return { autor: e.name || null, uid: e.uid || null, previa, ts: e.ts || null };
 }
 
 // A visão de UMA conversa pra quem pergunta: membros já como cartão (nome,
@@ -3705,7 +4288,7 @@ function conversaParaCliente(c, quemPergunta) {
       const conta = contaPorUid(uid);
       return conta ? cartaoDaConta(conta, quemPergunta) : { uid, name: 'Conta removida', removida: true };
     }),
-    ultimaMensagem: resumoDaUltimaMensagem(c.id),
+    ...pontaDaConversa(c.id, quemPergunta),
     chamada: { ativa: dentro.length > 0, dentro, chamando: [...(toques.get(c.id)?.keys() || [])] }
   };
 }
@@ -3716,6 +4299,7 @@ function nomePadraoDeGrupo(uids) {
 }
 
 loadConversas();
+loadLidas();
 
 // --- Mensagens favoritas (por pessoa) -----------------------------------------
 // `chatdata/.favoritos`: { [uid]: [{ conversa, id, autor, texto, tipo, ts, em }] }.
@@ -3976,28 +4560,302 @@ function saveWordle() {
 }
 loadWordle();
 
+// --- Chess ----------------------------------------------------------------
+// The server owns the game: it checks every move, runs the clocks and decides
+// how it ends. Apps only draw what comes in the `xadrez` notice.
+// `chess.js` (BSD-2-Clause) sits next to this file, like the Wordle words.
+let Chess = null;
+try { ({ Chess } = require('./chess.js')); } catch (e) { console.log('chess.js ausente — xadrez desativado.', e.code || e.message); }
+const XADREZ_FILE = path.join(CHAT_DIR, '.xadrez');
+const XADREZ_GUARDA_MS = 180 * 24 * 60 * 60 * 1000;
+const XADREZ_MINUTOS = [0, 1, 3, 5, 10, 15, 30];
+const XADREZ_MINUTO_MS = Number(process.env.XADREZ_MINUTO_MS) || 60000;   // the suite does not wait a minute
+// { id, conversa, ts, minutos, incremento, brancas, pretas, lances: ['e2e4'],
+//   tempo: [ms, ms] | null, desde, empate, revanche, proxima, fim: { motivo, vencedor } | null }
+let xadrez = { partidas: {} };
+function loadXadrez() {
+  if (!fs.existsSync(XADREZ_FILE)) return;
+  try {
+    const d = JSON.parse(decryptBuf(fs.readFileSync(XADREZ_FILE)).toString('utf8'));
+    if (d && typeof d.partidas === 'object') xadrez = d;
+  } catch (e) {
+    try { fs.renameSync(XADREZ_FILE, XADREZ_FILE + '.ilegivel-' + Date.now()); } catch { /* sem o que fazer */ }
+    console.error('Xadrez ilegível, posto de lado:', e.message);
+  }
+}
+function saveXadrez() {
+  try {
+    const corte = Date.now() - XADREZ_GUARDA_MS;
+    for (const p of Object.values(xadrez.partidas)) if ((p.desde || p.ts) < corte) apagaPartida(p);
+    escreveArquivoAtomico(XADREZ_FILE, encryptBuf(Buffer.from(JSON.stringify(xadrez), 'utf8')), { mode: 0o600 });
+  } catch (e) {
+    console.error('Não consegui salvar o xadrez:', e.message);
+  }
+}
+
+const tabuleiros = new Map();      // id -> Chess, so a move does not replay the whole game
+const relogiosDeXadrez = new Map();   // id -> timeout of the running clock
+function tabuleiroDe(p) {
+  let t = tabuleiros.get(p.id);
+  if (!t) {
+    t = new Chess();
+    for (const l of p.lances) t.move({ from: l.slice(0, 2), to: l.slice(2, 4), promotion: l[4] });
+    tabuleiros.set(p.id, t);
+    if (tabuleiros.size > 40) tabuleiros.delete(tabuleiros.keys().next().value);
+  }
+  return t;
+}
+function apagaPartida(p) {
+  delete xadrez.partidas[p.id];
+  tabuleiros.delete(p.id);
+  clearTimeout(relogiosDeXadrez.get(p.id));
+  relogiosDeXadrez.delete(p.id);
+}
+
+const ladoDaVez = p => p.lances.length % 2;   // 0: white, 1: black
+const emJogo = p => !!(p.brancas && p.pretas && !p.fim);
+// Both clocks wait for the first move of each side.
+const relogioCorre = p => emJogo(p) && !!p.tempo && p.lances.length >= 2;
+function restante(p) {
+  if (!p.tempo) return null;
+  const t = [...p.tempo];
+  if (relogioCorre(p)) t[ladoDaVez(p)] = Math.max(0, t[ladoDaVez(p)] - (Date.now() - p.desde));
+  return t;
+}
+
+// `placar`: points between these two in this conversation (draw = half each).
+function partidaParaCliente(p) {
+  if (!p) return null;
+  const nome = uid => { const c = uid && contaPorUid(uid); return uid ? { uid, nome: c ? c.nome : 'Conta removida' } : null; };
+  const placar = [0, 0];
+  if (p.brancas && p.pretas) {
+    for (const o of Object.values(xadrez.partidas)) {
+      if (o.conversa !== p.conversa || !o.fim || o.lances.length < 2) continue;
+      const trocado = o.brancas === p.pretas && o.pretas === p.brancas;
+      if (!trocado && !(o.brancas === p.brancas && o.pretas === p.pretas)) continue;
+      const pontos = o.fim.vencedor === null ? [0.5, 0.5] : o.fim.vencedor === 0 ? [1, 0] : [0, 1];
+      placar[0] += pontos[trocado ? 1 : 0];
+      placar[1] += pontos[trocado ? 0 : 1];
+    }
+  }
+  return {
+    id: p.id, conversa: p.conversa, ts: p.ts, minutos: p.minutos, incremento: p.incremento, brancas: nome(p.brancas), pretas: nome(p.pretas),
+    lances: p.lances, tempo: restante(p), corre: relogioCorre(p), empate: p.empate || null, revanche: p.revanche || null, proxima: p.proxima || null, fim: p.fim || null, placar
+  };
+}
+
+// The lobby: everything still open, and the latest finished ones.
+function partidasDaConversa(c) {
+  const todas = Object.values(xadrez.partidas).filter(p => p.conversa === c.id && !(p.fim && p.fim.motivo === 'cancelada')).sort((a, b) => b.ts - a.ts);
+  return [...todas.filter(p => !p.fim).slice(0, 60), ...todas.filter(p => p.fim).slice(0, 40)];
+}
+
+function avisaPartida(c, p, extra) {
+  avisaUids(c.membros, { type: 'xadrez', partida: partidaParaCliente(p), ...extra });
+}
+
+function armaRelogio(p) {
+  clearTimeout(relogiosDeXadrez.get(p.id));
+  relogiosDeXadrez.delete(p.id);
+  if (!relogioCorre(p)) return;
+  relogiosDeXadrez.set(p.id, setTimeout(() => {
+    if (!xadrez.partidas[p.id] || !relogioCorre(p)) return;
+    if (restante(p)[ladoDaVez(p)] > 0) { armaRelogio(p); return; }
+    // Out of time only loses if the other side still has something to win with.
+    const outro = 1 - ladoDaVez(p);
+    const pecas = tabuleiroDe(p).board().flat().filter(x => x && x.color === (outro === 0 ? 'w' : 'b')).length;
+    acabaPartida(p, 'tempo', pecas > 1 ? outro : null);
+    saveXadrez();
+    const c = conversaPorId(p.conversa);
+    if (c) avisaPartida(c, p);
+  }, restante(p)[ladoDaVez(p)] + 20));
+}
+
+function acabaPartida(p, motivo, vencedor) {
+  p.tempo = restante(p);
+  p.fim = { motivo, vencedor };
+  p.empate = null;
+  p.desde = Date.now();
+  clearTimeout(relogiosDeXadrez.get(p.id));
+  relogiosDeXadrez.delete(p.id);
+}
+
+function novaPartida(c, uid, { cor, minutos, incremento, contra }) {
+  if (!['brancas', 'pretas', 'sorteio'].includes(cor) || !XADREZ_MINUTOS.includes(minutos)) return null;
+  if (!Number.isInteger(incremento) || incremento < 0 || incremento > 30) return null;
+  const minhas = Object.values(xadrez.partidas).filter(p => !p.fim && (p.brancas === uid || p.pretas === uid));
+  if (minhas.length >= 20) return { erro: 'Você já tem partidas demais abertas.' };
+  // An invitation nobody accepted gives way to the new one.
+  for (const p of minhas) if (p.conversa === c.id && !emJogo(p) && !contra) { acabaPartida(p, 'cancelada', null); avisaPartida(c, p); }
+  const brancas = cor === 'brancas' || (cor === 'sorteio' && crypto.randomInt(2) === 0);
+  const p = {
+    id: crypto.randomBytes(8).toString('hex'), conversa: c.id, ts: Date.now(), minutos, incremento: minutos ? incremento : 0,
+    brancas: brancas ? uid : contra || null, pretas: brancas ? contra || null : uid, lances: [],
+    tempo: minutos ? [minutos * XADREZ_MINUTO_MS, minutos * XADREZ_MINUTO_MS] : null, desde: Date.now(), empate: null, revanche: null, proxima: null, fim: null
+  };
+  xadrez.partidas[p.id] = p;
+  saveXadrez();
+  return p;
+}
+
+function publicaPartida(c, p, uid, nome) {
+  const entrada = { id: crypto.randomBytes(6).toString('hex'), uid: 'app:xadrez', name: 'Xadrez', app: 'xadrez', xadrez: p.id, ts: Date.now() };
+  appendMessage(c.id, entrada);
+  const pub = JSON.stringify({ type: 'chat', id: entrada.id, uid: entrada.uid, name: 'Xadrez', app: 'xadrez', xadrez: partidaParaCliente(p), ts: entrada.ts });
+  const sala = rooms.get(c.id);
+  if (sala) for (const [, peer] of sala) safeSend(peer.ws, pub);
+  avisaUids(c.membros, { type: 'mensagem', conversa: c.id, autor: 'Xadrez', uid, previa: emJogo(p) ? 'Revanche começou' : `${nome} quer jogar xadrez`, ts: entrada.ts });
+}
+
+/// Applies one action; returns what is wrong, or null.
+function agePartida(c, p, uid, nome, { acao, lance, n }) {
+  const lado = p.brancas === uid ? 0 : p.pretas === uid ? 1 : -1;
+  const extra = {};
+  if (acao === 'revanche') {
+    if (!p.fim || p.fim.motivo === 'cancelada' || lado < 0 || p.proxima) return 'Esta partida não tem revanche.';
+    const outro = lado === 0 ? p.pretas : p.brancas;
+    if (!ehMembro(c, outro)) return 'A outra pessoa saiu da conversa.';
+    if (p.revanche && p.revanche !== uid) {
+      // Colours swap.
+      const nova = novaPartida(c, uid, { cor: lado === 0 ? 'pretas' : 'brancas', minutos: p.minutos, incremento: p.incremento, contra: outro });
+      if (nova.erro) return nova.erro;
+      p.proxima = nova.id;
+      publicaPartida(c, nova, uid, nome);
+      avisaPartida(c, nova);
+    } else p.revanche = uid;
+  } else if (p.fim) {
+    return 'A partida já acabou.';
+  } else if (acao === 'entrar') {
+    if (lado >= 0 || emJogo(p)) return lado >= 0 ? 'Você já está nesta partida.' : 'Outra pessoa entrou antes.';
+    if (p.brancas) p.pretas = uid; else p.brancas = uid;
+    p.desde = Date.now();
+  } else if (acao === 'cancelar') {
+    if (lado < 0 || emJogo(p)) return 'Não dá para cancelar esta partida.';
+    acabaPartida(p, 'cancelada', null);
+  } else if (lado < 0 || !emJogo(p)) {
+    return 'Você não está jogando esta partida.';
+  } else if (acao === 'lance') {
+    if (ladoDaVez(p) !== lado || n !== p.lances.length) return 'Não é a sua vez.';
+    if (typeof lance !== 'string' || !/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(lance)) return 'Lance inválido.';
+    const t = restante(p);
+    if (t && t[lado] <= 0) return 'Seu tempo acabou.';
+    const tab = tabuleiroDe(p);
+    // Without the piece, chess.js would quietly refuse; extra letters it ignores.
+    let feito = null; try { feito = tab.move({ from: lance.slice(0, 2), to: lance.slice(2, 4), promotion: lance[4] }); } catch { /* ilegal */ }
+    if (!feito) return 'Lance inválido.';
+    p.lances.push(feito.from + feito.to + (feito.promotion || ''));
+    if (t) {
+      if (p.lances.length > 2) t[lado] += p.incremento * 1000;
+      p.tempo = t;
+    }
+    p.desde = Date.now();
+    p.empate = null;
+    extra.lance = true;
+    if (tab.isCheckmate()) acabaPartida(p, 'mate', lado);
+    else if (tab.isStalemate()) acabaPartida(p, 'afogamento', null);
+    else if (tab.isInsufficientMaterial()) acabaPartida(p, 'material', null);
+    else if (tab.isThreefoldRepetition()) acabaPartida(p, 'repeticao', null);
+    else if (tab.isDrawByFiftyMoves()) acabaPartida(p, 'cinquenta', null);
+  } else if (acao === 'desistir') {
+    // Giving up before both sides moved is no win for anyone.
+    if (p.lances.length < 2) acabaPartida(p, 'cancelada', null); else acabaPartida(p, 'desistencia', 1 - lado);
+  } else if (acao === 'empate') {
+    if (p.empate && p.empate !== uid) acabaPartida(p, 'acordo', null);
+    else p.empate = uid;
+  } else if (acao === 'recusar-empate') {
+    if (!p.empate) return 'Não há proposta de empate.';
+    p.empate = null;
+  } else return 'Pedido inválido.';
+  armaRelogio(p);
+  saveXadrez();
+  avisaPartida(c, p, extra);
+  return null;
+}
+loadXadrez();
+if (Chess) for (const p of Object.values(xadrez.partidas)) armaRelogio(p);
+
+// Quem está com um grupo da pessoa aberto recarrega a grade da mensagem
+// (só o dia vai junto; as cores vêm pelo GET, que confere o membro).
+function avisaWordle(uid, dia) {
+  const aviso = JSON.stringify({ type: 'wordle-grupo', dia });
+  for (const c of conversasDe(uid)) {
+    if (c.tipo !== 'grupo') continue;
+    const sala = rooms.get(c.id);
+    if (sala) for (const [, peer] of sala) safeSend(peer.ws, aviso);
+  }
+}
+
+// Longest and current run of consecutive days won, and how many were won.
+function wordleSequencias(dias) {
+  let melhor = 0, atual = 0, anterior = null, vitorias = 0;
+  for (const d of [...dias.keys()].sort((a, b) => a - b)) {
+    if (!dias.get(d)) { atual = 0; anterior = d; continue; }
+    vitorias++;
+    atual = anterior === d - 1 ? atual + 1 : 1;
+    anterior = d;
+    melhor = Math.max(melhor, atual);
+  }
+  // A run that did not reach yesterday is over.
+  if (anterior === null || anterior < wordleDia() - 1) atual = 0;
+  return { vitorias, atual, melhor };
+}
+
+// One person's numbers: games, wins, runs and in how many tries they won.
+function wordlePessoais(uid) {
+  const dias = new Map();
+  const dist = Array(WORDLE_TENTATIVAS).fill(0);
+  let jogos = 0, ganhos = 0;
+  for (const [chave, regs] of Object.entries(wordleDados.dias || {})) {
+    const reg = regs[uid];
+    if (!reg || !reg.fim) continue;
+    jogos++;
+    const ganhou = reg.fim === 'ganhou';
+    if (ganhou) { ganhos++; dist[reg.tentativas.length - 1]++; }
+    const base = wordleBase(chave);
+    dias.set(base, !!dias.get(base) || ganhou);
+  }
+  const { atual, melhor } = wordleSequencias(dias);
+  return { jogos, vitorias: jogos ? Math.round(ganhos * 100 / jogos) : 0, atual, melhor, dist };
+}
+
 function wordleEstadoDe(uid, dia) {
   const reg = (wordleDados.dias[dia] || {})[uid] || { tentativas: [], fim: null };
   const resposta = wordlePalavraDoDia(dia);
   return {
     dia, numero: wordleNumero(dia), max: WORDLE_TENTATIVAS, fim: reg.fim,
     tentativas: reg.tentativas.map(p => ({ palavra: p, cores: wordleCores(p, resposta) })),
-    resposta: reg.fim ? resposta : undefined
+    resposta: reg.fim ? resposta : undefined,
+    minhas: wordlePessoais(uid)
   };
 }
 
 // Resumo do grupo no dia: quem jogou e só as CORES (nunca as letras), mais a
 // sequência de dias seguidos (até ontem) em que alguém do grupo acertou.
+// Group statistics: share of the days somebody finished that were won, and the
+// longest run of won days.
+function wordleEstatisticas(membros) {
+  const dias = new Map();   // base day -> won?
+  for (const [chave, regs] of Object.entries(wordleDados.dias || {})) {
+    const fins = membros.map(u => (regs[u] || {}).fim).filter(Boolean);
+    if (!fins.length) continue;
+    const base = wordleBase(chave);
+    dias.set(base, !!dias.get(base) || fins.includes('ganhou'));
+  }
+  const { vitorias, melhor } = wordleSequencias(dias);
+  return { vitorias: dias.size ? Math.round(vitorias * 100 / dias.size) : 0, melhor };
+}
+
 function wordleDoGrupo(conversa, dia) {
   const resposta = wordlePalavraDoDia(dia);
   const jogadores = [];
   for (const uid of conversa.membros) {
     const reg = (wordleDados.dias[dia] || {})[uid];
-    if (!reg || !reg.tentativas.length) continue;
+    if (!reg) continue;
     const conta = contaPorUid(uid);
     jogadores.push({
       uid, name: conta ? conta.nome : 'Alguém', avatar: conta ? avatarUrlDaConta(conta) : null,
       n: reg.tentativas.length, fim: reg.fim,
+      jogando: !reg.fim && Date.now() - (reg.ts || 0) < 15 * 60 * 1000,
       cores: reg.tentativas.map(p => wordleCores(p, resposta))
     });
   }
@@ -4018,7 +4876,7 @@ function wordleDoGrupo(conversa, dia) {
     ontem.push({ uid, name: conta ? conta.nome : 'Alguém', avatar: conta ? avatarUrlDaConta(conta) : null,
       n: reg.tentativas.length, fim: reg.fim, cores: reg.tentativas.map(p => wordleCores(p, ontemResp)) });
   }
-  return { dia, numero: wordleNumero(dia), streak, hoje: jogadores, ontem };
+  return { dia, numero: wordleNumero(dia), streak, hoje: jogadores, ontem, ...wordleEstatisticas(conversa.membros) };
 }
 
 // Retrato de uma entrada do histórico para o favorito.
@@ -4094,6 +4952,8 @@ wss.on('connection', (ws, req) => {
     return;
   }
   conexoesPorIp.set(ip, abertas + 1);
+  // A malformed frame closes only this connection ('close' runs right after).
+  ws.on('error', () => {});
   ws.on('close', () => {
     const agora = (conexoesPorIp.get(ip) || 1) - 1;
     if (agora <= 0) conexoesPorIp.delete(ip);
@@ -4119,6 +4979,7 @@ wss.on('connection', (ws, req) => {
   // apresentar com o nome de ninguém.
   const cookies = parseCookies(req);
   const session = (cookies.session && sessions.get(cookies.session)) || null;
+  if (session) ws.loggedIp = ip;
   let myName = session ? session.name : 'Anônimo';
   // Conta local: resolve o avatar AGORA a partir da conta, não do que ficou
   // salvo na sessão no login — senão trocar o avatar só valeria depois de
@@ -4178,6 +5039,7 @@ wss.on('connection', (ws, req) => {
       if (!avisosPorUid.has(myUid)) avisosPorUid.set(myUid, new Set());
       avisosPorUid.get(myUid).add(ws);
       marcaVisto(session);
+      if (msg.lidas === true) comecaLidas(myUid);
       safeSend(ws, JSON.stringify({ type: 'avisos-ok' }));
       // Retrato do que já está acontecendo: quem entra no canal no meio de uma
       // chamada precisa saber, senão só descobre na próxima mudança.
@@ -4190,6 +5052,16 @@ wss.on('connection', (ws, req) => {
         if (t) safeSend(ws, JSON.stringify(eventoDeToque(c.id, t.quem, t.ate)));
       }
       avisaAmigos(myUid, { type: 'status-amigo', uid: myUid, status: statusVisivelDe(myUid) });
+      return;
+    }
+
+    // The person has seen the conversation up to now; their other devices follow.
+    if (msg.type === 'lida') {
+      const c = conversaPorId(msg.conversa);
+      if (!myUid || !c || !ehMembro(c, myUid)) return;
+      marcaLida(myUid, c.id);
+      const aviso = JSON.stringify({ type: 'lida', conversa: c.id });
+      for (const w of avisosPorUid.get(myUid) || []) if (w !== ws) safeSend(w, aviso);
       return;
     }
 
@@ -4298,6 +5170,12 @@ wss.on('connection', (ws, req) => {
       // há como saber, e fingir que sabe é que dá divergência.
       const souEspectador = !!msg.espectador;
 
+      // Coming back on a new socket: the old one may still look alive (it only
+      // drops at the next ping), and everyone would see the person twice.
+      const velho = typeof msg.antes === 'string' ? room.get(msg.antes) : null;
+      if (velho && myUid && velho.uid === myUid && velho.ws !== ws) velho.ws.terminate();
+      const fantasma = velho && velho.uid === myUid ? msg.antes : null;
+
       const joinedPayload = JSON.stringify({ type: 'peer-joined', id: myId, uid: myUid || undefined, arroba: myArroba || undefined, name: myName, avatar: myAvatar, color: myColor, nameColor: myNameColor, nameEffect: myNameEffect, owner: souDono, forcedMute: silenciado, status: statusParaOutros(minhaChave), bio: minhaBio, espectador: souEspectador });
       for (const [, peer] of room) {
         safeSend(peer.ws, joinedPayload);
@@ -4317,7 +5195,7 @@ wss.on('connection', (ws, req) => {
         conversa: conversa.id,
         tipo: conversa.tipo,
         icone: urlDoIconeDeGrupo(conversa),
-        peers: [...room.entries()].map(([id, peer]) => ({
+        peers: [...room.entries()].filter(([id]) => id !== fantasma).map(([id, peer]) => ({
           id, uid: peer.uid || undefined, arroba: peer.arroba || undefined, name: peer.name, avatar: peer.avatar,
           color: peer.color || null, nameColor: peer.nameColor || null, nameEffect: peer.nameEffect || null,
           muted: !!peer.muted, deafened: !!peer.deafened, atividade: peer.atividade || null,
@@ -4330,14 +5208,12 @@ wss.on('connection', (ws, req) => {
 
       // Histórico de chat da sala (últimas mensagens salvas em disco)
       const history = loadHistoryPayload(currentRoom);
-      if (history.length) {
-        safeSend(ws, JSON.stringify({ type: 'chat-history', messages: history }));
-      }
+      // Sent even when empty: the client tells "empty" from "still loading".
+      safeSend(ws, JSON.stringify({ type: 'chat-history', messages: history.messages, more: history.more }));
       // Depois do histórico: a barra de fixado só faz sentido com as mensagens
       // já na tela pra ela poder rolar até lá.
-      if (roomPins.has(currentRoom)) {
-        safeSend(ws, JSON.stringify({ type: 'chat-pin', pinned: roomPins.get(currentRoom) }));
-      }
+      const aqui = conversaPorId(currentRoom);
+      if (aqui?.fixadas?.length) safeSend(ws, pinsPayload(aqui));
       // O quadro branco que já estava desenhado. Vai em UMA mensagem com todos
       // os traços — mandar um por um seria uma rajada de centenas de frames na
       // entrada de cada pessoa.
@@ -4504,6 +5380,17 @@ wss.on('connection', (ws, req) => {
       return;
     }
 
+    // Who has the Wordle or the chess open (tile "X is playing", chess audience).
+    if ((msg.type === 'wordle-state' || msg.type === 'xadrez-state') && currentRoom) {
+      const room = rooms.get(currentRoom);
+      if (!room) return;
+      const payload = JSON.stringify({ type: msg.type, from: myId, active: !!msg.active });
+      for (const [id, peer] of room) {
+        if (id !== myId) safeSend(peer.ws, payload);
+      }
+      return;
+    }
+
     if (msg.type === 'camera-state' && currentRoom) {
       const room = rooms.get(currentRoom);
       if (!room) return;
@@ -4542,6 +5429,16 @@ wss.on('connection', (ws, req) => {
       const room = rooms.get(currentRoom);
       if (!room) return;
 
+      // `nonce`: the app keeps the message until it hears "chat-ok" and sends it
+      // again after a reconnection, so the same one can arrive twice.
+      const nonce = typeof msg.nonce === 'string' && myUid ? msg.nonce.slice(0, 32) : null;
+      const confirma = () => {
+        if (!nonce) return;
+        lembraNonce(myUid + ' ' + nonce);
+        safeSend(ws, JSON.stringify({ type: 'chat-ok', nonce }));
+      };
+      if (nonce && noncesRecebidos.has(myUid + ' ' + nonce)) { confirma(); return; }
+
       // Limite de ritmo (item 9 do ROADMAP). Não existia nenhum: o teto
       // teórico era 300 imagens × 5MB POR SALA, e o número de salas é livre.
       // Numa VPS de 954MB e 39GB, uma pessoa distraída com o dedo no Enter (ou
@@ -4556,7 +5453,7 @@ wss.on('connection', (ws, req) => {
       const temImagem = !!(msg.image && typeof msg.image.data === 'string');
       if (textosRecentes >= LIMITE_DE_TEXTO || (temImagem && imagensRecentes >= LIMITE_DE_IMAGEM)) {
         safeSend(ws, JSON.stringify({
-          type: 'chat-recusado',
+          type: 'chat-recusado', nonce: nonce || undefined,
           motivo: temImagem && imagensRecentes >= LIMITE_DE_IMAGEM ? 'imagens' : 'ritmo'
         }));
         return;
@@ -4600,7 +5497,7 @@ wss.on('connection', (ws, req) => {
         }
       }
 
-      if (!text && !imageId && !gif && !enquete && !arquivo) return;
+      if (!text && !imageId && !gif && !enquete && !arquivo) { confirma(); return; }
 
       // --- Sussurro: mensagem só pra quem foi escolhido ------------------
       //
@@ -4659,8 +5556,9 @@ wss.on('connection', (ws, req) => {
 
       const conversaDoChat = conversaPorId(currentRoom);
       if (conversaDoChat) {
-        const previaDoAviso = text ? text.replace(/\s+/g, ' ').slice(0, 80)
+        const previaDoAviso = text ? text.replace(/\s+/g, ' ').slice(0, 300)
           : (imageBuf ? '[imagem]' : (arquivo ? '[arquivo]' : (gif ? '[GIF]' : (enquete ? '[enquete]' : ''))));
+        if (myUid) marcaLida(myUid, conversaDoChat.id);
         avisaUids(conversaDoChat.membros, { type: 'mensagem', conversa: conversaDoChat.id, autor: myName, uid: myUid || undefined, previa: previaDoAviso, ts });
       }
 
@@ -4679,6 +5577,7 @@ wss.on('connection', (ws, req) => {
       for (const [, peer] of room) {
         safeSend(peer.ws, payload);
       }
+      confirma();
       return;
     }
 
@@ -4698,9 +5597,8 @@ wss.on('connection', (ws, req) => {
       if (mencao.uids.length) entry.mentionUids = mencao.uids; else delete entry.mentionUids;
       // A entrada já foi gravada dentro do editMessageEntry; regravar aqui é
       // o que fixa a menção nova no disco.
-      const todas = readRoomEntries(currentRoom);
-      const i = todas.findIndex(e => entryId(e) === id);
-      if (i !== -1) { todas[i] = entry; writeRoomEntries(currentRoom, todas); }
+      const found = findEntry(currentRoom, id);
+      if (found) saveFound(currentRoom, { ...found, entry });
       const payload = JSON.stringify({
         type: 'chat-edit', id, text: entry.text || undefined,
         editedAt: entry.editedAt,
@@ -4878,24 +5776,22 @@ wss.on('connection', (ws, req) => {
     // senha. Guarda um retrato (texto/autor) em vez de só o id, pra a barra
     // continuar dizendo alguma coisa se a mensagem original for apagada.
     if (msg.type === 'chat-pin' && currentRoom) {
-      const room = rooms.get(currentRoom);
-      if (!room) return;
-      if (msg.id === null) {
-        roomPins.delete(currentRoom);
-      } else {
-        const id = typeof msg.id === 'string' ? msg.id.slice(0, 64) : null;
-        if (!id) return;
-        const entries = readRoomEntries(currentRoom);
-        const entry = entries.find(e => entryId(e) === id);
-        if (!entry || entry.sys) return;
-        roomPins.set(currentRoom, {
-          id, name: entry.name,
-          text: (entry.text || (entry.imageId ? '📷 Imagem' : '')).slice(0, 200),
-          by: myName, ts: Date.now()
-        });
+      const c = conversaPorId(currentRoom);
+      if (!c) return;
+      const fixadas = c.fixadas || [];
+      // `id: null` comes from apps that only know the last pinned one.
+      const id = msg.id === null ? fixadas[0]?.id : msg.id;
+      if (typeof id !== 'string') return;
+      const ja = fixadas.some(f => f.id === id);
+      if (msg.id === null || msg.fixa === false) {
+        if (ja) mudaFixadas(c, fixadas.filter(f => f.id !== id));
+        return;
       }
-      const payload = JSON.stringify({ type: 'chat-pin', pinned: roomPins.get(currentRoom) || null });
-      for (const [, peer] of room) safeSend(peer.ws, payload);
+      const entry = ja ? null : findEntry(currentRoom, id)?.entry;
+      if (!entry || entry.sys) return;
+      const text = (entry.text || (entry.imageId ? '📷 Imagem' : '')).slice(0, 200);
+      mudaFixadas(c, [{ id, name: entry.name, text, by: myName, ts: Date.now() }, ...fixadas]);
+      registraSistema(c, 'fixou', `${myName} fixou uma mensagem neste canal.`, { quem: myName, alvo: id });
       return;
     }
 
@@ -4911,13 +5807,9 @@ wss.on('connection', (ws, req) => {
       if (ok) {
         const payload = JSON.stringify({ type: 'chat-delete', id });
         for (const [, peer] of room) safeSend(peer.ws, payload);
-        // Mensagem fixada que foi apagada não pode continuar na barra do topo
-        // apontando pra nada.
-        if (roomPins.get(currentRoom)?.id === id) {
-          roomPins.delete(currentRoom);
-          const semPin = JSON.stringify({ type: 'chat-pin', pinned: null });
-          for (const [, peer] of room) safeSend(peer.ws, semPin);
-        }
+        // A pinned message that was deleted cannot stay on the list.
+        const c = conversaPorId(currentRoom);
+        if (c?.fixadas?.some(f => f.id === id)) mudaFixadas(c, c.fixadas.filter(f => f.id !== id));
       }
       return;
     }
@@ -4944,7 +5836,6 @@ wss.on('connection', (ws, req) => {
       rooms.delete(currentRoom);
       // Tudo que é de moderação morre com a sala. A senha NÃO: ela agora vive
       // em disco, e é o que impede recriar o nome pra ler o histórico.
-      roomPins.delete(currentRoom);
       roomOwners.delete(currentRoom);
       roomBans.delete(currentRoom);
       roomForcedMutes.delete(currentRoom);
@@ -4986,5 +5877,6 @@ const heartbeatTimer = setInterval(() => {
 wss.on('close', () => clearInterval(heartbeatTimer));
 
 server.listen(PORT, () => {
+  getIceServers();
   console.log(`Servidor rodando na porta ${PORT}`);
 });

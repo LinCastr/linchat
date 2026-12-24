@@ -8,6 +8,8 @@ pub const ATRASOS_TESTADOS: [usize; 4] = [1, 2, 3, 4];
 pub const CORRELACAO_MINIMA: f32 = 0.72;
 /// Número de ciclos seguidos com suspeita para disparar o aviso.
 pub const CICLOS_PRA_AVISAR: usize = 5;
+/// Same level that lights the green ring.
+const AUDIVEL: f32 = 12.0;
 
 /// Detector de eco / microfonia acústica entre o som emitido e retornado.
 ///
@@ -93,6 +95,12 @@ impl DetectorEco {
                 continue;
             }
             if hist_peer.len() < AMOSTRAS_DE_ECO {
+                continue;
+            }
+            // Correlation has no volume: what the echo canceller leaves behind
+            // follows my voice too, but nobody hears it.
+            if hist_peer.iter().copied().fold(0.0f32, f32::max) < AUDIVEL {
+                self.suspeitas.remove(id);
                 continue;
             }
 
@@ -242,6 +250,17 @@ mod testes {
             detector.registra_nivel_peer("ana", onda(ciclo as f32));
             let avisos = detector.verificar_eco();
             assert!(avisos.is_empty());
+        }
+    }
+
+    #[test]
+    fn resto_inaudivel_nao_e_eco() {
+        let mut detector = DetectorEco::new();
+        let onda = |i: f32| 40.0 + 35.0 * (i / 3.0).sin();
+        for ciclo in 0..60 {
+            detector.registra_meu_nivel(onda(ciclo as f32));
+            detector.registra_nivel_peer("ana", onda((ciclo - 2) as f32) / 50.0);
+            assert!(detector.verificar_eco().is_empty());
         }
     }
 

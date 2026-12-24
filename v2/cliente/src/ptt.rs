@@ -1,7 +1,7 @@
 //! Módulo de Push-to-talk (PTT).
 //!
 //! Gerencia a configuração do atalho (tecla, estado ativo), a persistência
-//! em `~/.config/lincast-chat/ptt.json`, o mapeamento para nomes amigáveis
+//! em `~/.config/linchat/ptt.json`, o mapeamento para nomes amigáveis
 //! e a tentativa de registro global via portal `GlobalShortcuts` do Wayland (ashpd).
 
 use futures_util::StreamExt;
@@ -26,7 +26,7 @@ impl Default for PttConfig {
 }
 
 fn arquivo_config() -> Option<PathBuf> {
-    let dir = directories::ProjectDirs::from("", "", "lincast-chat")?;
+    let dir = directories::ProjectDirs::from("", "", "linchat")?;
     Some(dir.config_dir().join("ptt.json"))
 }
 
@@ -173,7 +173,7 @@ pub async fn inicia_portal_global(
         .map_err(|e| format!("Falha ao criar sessão no portal GlobalShortcuts: {e}"))?;
 
     // (id, descrição, gatilho preferido). No Hyprland o gatilho de verdade vem
-    // do `hyprland.conf`; a tela de atalhos mostra a linha pronta.
+    // da configuração dele; a tela de atalhos mostra a linha pronta.
     let shortcuts: Vec<NewShortcut> = gatilhos
         .iter()
         .map(|(id, descricao, gatilho)| {

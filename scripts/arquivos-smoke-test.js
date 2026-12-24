@@ -101,6 +101,29 @@ const gif = tam => { const b = Buffer.alloc(tam); b.write('GIF89a'); return b; }
   const hist = wb.msgs.filter(x => x.type === 'chat-history').flatMap(x => x.messages || []);
   confere(hist.some(x => x.arquivo && x.arquivo.id === arquivoId), 'histórico traz o anexo');
 
+  // Sent by HTTP: the sender may have closed the conversation meanwhile.
+  r = await http('POST', `/api/arquivo?conversa=${encodeURIComponent(g.id)}&nome=nota.txt`, null, A.ck, Buffer.from('conteudo'), { 'Content-Type': 'application/octet-stream' });
+  const outro = r.j.arquivoId, postar = `/api/arquivo/${encodeURIComponent(g.id)}/${outro}/enviar`;
+  r = await http('POST', postar, { texto: 'roubado' }, B.ck);
+  confere(r.s === 404, 'ninguém publica o arquivo de outra pessoa');
+  wa.close();
+  await espera(200);
+  r = await http('POST', postar, { texto: 'com legenda' }, A.ck);
+  await espera(200);
+  const publicado = wb.msgs.find(x => x.type === 'chat' && x.arquivo && x.arquivo.id === outro);
+  confere(r.s === 200 && publicado && publicado.text === 'com legenda' && publicado.uid === A.uid, 'arquivo publicado sem estar na conversa');
+  r = await http('POST', postar, { texto: 'de novo' }, A.ck);
+  confere(r.s === 404, 'o mesmo envio não vira duas mensagens');
+
+  r = await http('POST', '/api/conversas/dm', { uid: B.uid }, A.ck);
+  const dm = r.j.conversa;
+  r = await http('POST', `/api/conversas/${encodeURIComponent(dm.id)}/encaminhar`, { origem: g.id, mensagem: publicado.id }, B.ck);
+  confere(r.s === 200, 'arquivo pode ser encaminhado', r.s + ' ' + r.t);
+  envia(wb, { type: 'join', conversa: dm.id });
+  await espera(400);
+  const copia = wb.msgs.filter(x => x.type === 'chat-history').flatMap(x => x.messages || []).find(x => x.fwd && x.arquivo);
+  confere(copia && copia.arquivo.id !== outro && copia.arquivo.nome === 'nota.txt', 'a cópia tem arquivo próprio');
+
   secao('apagar grupo');
   r = await http('DELETE', '/api/grupos/' + encodeURIComponent(g.id), null, B.ck);
   confere(r.s === 403, 'membro que não é dono não apaga');
@@ -110,6 +133,8 @@ const gif = tam => { const b = Buffer.alloc(tam); b.write('GIF89a'); return b; }
   confere(!(r.j.conversas || []).some(c => c.id === g.id), 'grupo some da lista dos membros');
   r = await fetch(`${base}/api/arquivo/${encodeURIComponent(g.id)}/${arquivoId}`, { headers: { Cookie: A.ck } });
   confere(r.status === 404, 'arquivo some junto com o grupo');
+  r = await fetch(`${base}/api/arquivo/${encodeURIComponent(dm.id)}/${copia.arquivo.id}`, { headers: { Cookie: A.ck } });
+  confere(r.status === 200 && await r.text() === 'conteudo', 'o encaminhado continua, mesmo sem o original');
 
   secao('listas de jogos do perfil');
   r = await http('PUT', '/api/conta/jogos', { favorito: { id: 1, nome: 'Outer Wilds' }, gosto: [{ id: 2, nome: 'Terraria' }, { id: 2, nome: 'repetido' }, { id: 'x', nome: 'ruim' }], quero: [] }, A.ck);

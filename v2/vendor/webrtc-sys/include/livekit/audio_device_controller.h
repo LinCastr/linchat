@@ -67,6 +67,7 @@ class AudioDeviceController {
 
   // ADM recording control
   void set_adm_recording_enabled(bool enabled) const;
+  bool revive_platform_adm() const;
   bool adm_recording_enabled() const;
 
   // ADM playout control

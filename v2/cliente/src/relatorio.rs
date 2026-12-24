@@ -10,7 +10,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::{Deserialize, Serialize};
 
 /// Teto do arquivo de log de uma sessão (o que passar disso é descartado).
-const TETO_BYTES: u64 = 2 * 1024 * 1024;
+const TETO_BYTES: u64 = 32 * 1024 * 1024;
+
+/// The server refuses reports over 1 MB. A longer one goes without its middle:
+/// the start says which machine it is, the end what went wrong.
+const INICIO: usize = 100_000;
+const FIM: usize = 800_000;
 
 static ENVIAR: AtomicBool = AtomicBool::new(true);
 static JA_ENVIOU_NA_ABERTURA: AtomicBool = AtomicBool::new(false);
@@ -26,7 +31,7 @@ fn verdadeiro() -> bool {
 }
 
 fn pasta() -> Option<PathBuf> {
-    let dir = directories::ProjectDirs::from("", "", "lincast-chat")?;
+    let dir = directories::ProjectDirs::from("", "", "linchat")?;
     Some(dir.config_dir().to_path_buf())
 }
 
@@ -114,6 +119,20 @@ pub fn alvo_do_log() -> env_logger::Target {
     }))
 }
 
+fn encurta(texto: String) -> String {
+    if texto.len() <= INICIO + FIM {
+        return texto;
+    }
+    let ini = texto.floor_char_boundary(INICIO);
+    let fim = texto.ceil_char_boundary(texto.len() - FIM);
+    format!(
+        "{}\n[... {} bytes ...]\n{}",
+        &texto[..ini],
+        fim - ini,
+        &texto[fim..]
+    )
+}
+
 /// Troca por `[oculto]` o que não pode sair do computador.
 pub fn limpa(texto: &str) -> String {
     let mut saida = String::with_capacity(texto.len());
@@ -127,15 +146,14 @@ pub fn limpa(texto: &str) -> String {
             "password=",
             "Cookie: ",
         ] {
-            while let Some(i) = l.find(marca) {
-                let ini = i + marca.len();
+            let mut de = 0;
+            while let Some(i) = l[de..].find(marca) {
+                let ini = de + i + marca.len();
                 let fim = l[ini..]
                     .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '&' | ';' | ','))
                     .map_or(l.len(), |n| ini + n);
-                if l[ini..fim] == *"[oculto]" {
-                    break;
-                }
                 l.replace_range(ini..fim, "[oculto]");
+                de = ini;
             }
         }
         saida.push_str(&l);
@@ -153,7 +171,12 @@ fn manda(srv: &crate::api::Servidor, token: &str, caminho: &PathBuf) -> bool {
         let _ = std::fs::remove_file(caminho);
         return true;
     }
-    match crate::api::envia_relatorio(srv, token, env!("CARGO_PKG_VERSION"), &limpa(&texto)) {
+    match crate::api::envia_relatorio(
+        srv,
+        token,
+        env!("CARGO_PKG_VERSION"),
+        &encurta(limpa(&texto)),
+    ) {
         Ok(()) => {
             let _ = std::fs::remove_file(caminho);
             true
@@ -198,13 +221,23 @@ pub fn envia_ao_fechar(srv: &crate::api::Servidor, token: Option<&str>) {
 
 #[cfg(test)]
 mod testes {
-    use super::limpa;
+    use super::{encurta, limpa};
+
+    #[test]
+    fn a_long_report_keeps_start_and_end() {
+        let t = encurta(format!("começo {} fim", "é".repeat(2_000_000)));
+        assert!(t.len() < 1_000_000);
+        assert!(t.starts_with("começo") && t.ends_with("fim"));
+        assert_eq!(encurta("curto".into()), "curto");
+    }
 
     #[test]
     fn oculta_token_cookie_e_senha_de_convite() {
         let t = limpa("GET x Cookie: session=abc123 depois\nconcord://sala/x#k=ZZZ fim\n");
         assert!(!t.contains("abc123") && !t.contains("ZZZ"));
         assert!(t.contains("depois") && t.contains("fim"));
+        let duas = limpa("a?token=AAA e b?token=BBB fim");
+        assert_eq!(duas, "a?token=[oculto] e b?token=[oculto] fim\n");
     }
 
     #[test]

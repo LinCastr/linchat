@@ -2,8 +2,9 @@
 //!
 //! Permite listar entradas e saídas de áudio disponíveis via WebRTC ADM,
 //! selecionar dispositivo ativo por índice ou GUID estável e persistir as
-//! escolhas do usuário em `~/.config/lincast-chat/dispositivos.json`.
+//! escolhas do usuário em `~/.config/linchat/dispositivos.json`.
 
+use crate::captura_camera::DispositivoCamera;
 use libwebrtc::peer_connection_factory::PeerConnectionFactory;
 use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
 use serde::{Deserialize, Serialize};
@@ -22,13 +23,22 @@ pub struct ConfigDispositivos {
     pub entrada_nome: Option<String>,
     pub saida_guid: Option<String>,
     pub saida_nome: Option<String>,
-    /// Microfone pelo RNNoise (`concord-audio microfone`) em vez do libwebrtc.
+    /// Microfone pelo RNNoise (`linchat-audio microfone`) em vez do libwebrtc.
     #[serde(default)]
     pub supressao_ruido: bool,
+    /// Lowest input level that is sent, 0 to 100 (empty: everything).
+    #[serde(default)]
+    pub sensibilidade: Option<u8>,
+    /// Name and index of the chosen camera (two cameras may share the name).
+    #[serde(default)]
+    pub camera: Option<(String, usize)>,
+    /// My own camera is shown mirrored, to me only, unless this is on.
+    #[serde(default)]
+    pub camera_sem_espelho: bool,
 }
 
 fn arquivo_config() -> Option<PathBuf> {
-    let dir = directories::ProjectDirs::from("", "", "lincast-chat")?;
+    let dir = directories::ProjectDirs::from("", "", "linchat")?;
     Some(dir.config_dir().join("dispositivos.json"))
 }
 
@@ -51,6 +61,30 @@ pub fn salva_config(config: &ConfigDispositivos) {
     }
     if let Ok(json) = serde_json::to_string_pretty(config) {
         let _ = std::fs::write(arq, json);
+    }
+}
+
+/// The camera to open: the one chosen before if it is still plugged in (its
+/// index may have changed), otherwise the first.
+pub fn camera_preferida(
+    cameras: &[DispositivoCamera],
+    escolhida: Option<&(String, usize)>,
+) -> Option<usize> {
+    let mesmo_nome = |c: &&DispositivoCamera| escolhida.is_some_and(|(n, _)| *n == c.nome);
+    cameras
+        .iter()
+        .filter(mesmo_nome)
+        .find(|c| escolhida.is_some_and(|(_, i)| *i == c.indice))
+        .or_else(|| cameras.iter().find(mesmo_nome))
+        .or_else(|| cameras.first())
+        .map(|c| c.indice)
+}
+
+pub fn lembra_camera(cameras: &[DispositivoCamera], indice: usize) {
+    if let Some(c) = cameras.iter().find(|c| c.indice == indice) {
+        let mut cfg = carrega_config();
+        cfg.camera = Some((c.nome.clone(), indice));
+        salva_config(&cfg);
     }
 }
 
@@ -179,6 +213,18 @@ fn troca_reproducao(fabrica: &PeerConnectionFactory, indice: u16) -> bool {
     ok
 }
 
+/// The devices the person chose, on a freshly opened sound module.
+pub fn aplica_escolhidos(fabrica: &PeerConnectionFactory) -> ConfigDispositivos {
+    let cfg = carrega_config();
+    if let Some(guid) = &cfg.entrada_guid {
+        aplica_dispositivo_gravacao(fabrica, guid);
+    }
+    if let Some(guid) = &cfg.saida_guid {
+        aplica_dispositivo_reproducao(fabrica, guid);
+    }
+    cfg
+}
+
 /// Aplica o dispositivo de reprodução (saída).
 pub fn aplica_dispositivo_reproducao(fabrica: &PeerConnectionFactory, guid: &str) -> bool {
     if !guid.starts_with(CHAVE_POR_NOME) {
@@ -200,6 +246,7 @@ mod tests {
             saida_guid: Some("fone-guid-2".into()),
             saida_nome: Some("Fone de Ouvido".into()),
             supressao_ruido: true,
+            ..Default::default()
         };
 
         let json = serde_json::to_string(&cfg).expect("serializa");
@@ -208,6 +255,22 @@ mod tests {
         assert_eq!(recuperado.entrada_nome.as_deref(), Some("Microfone USB"));
         assert_eq!(recuperado.saida_guid.as_deref(), Some("fone-guid-2"));
         assert_eq!(recuperado.saida_nome.as_deref(), Some("Fone de Ouvido"));
+    }
+
+    #[test]
+    fn the_chosen_camera_is_found_again() {
+        let cam = |indice, nome: &str| DispositivoCamera {
+            indice,
+            nome: nome.into(),
+            caminho: String::new(),
+        };
+        let lista = [cam(0, "Notebook"), cam(2, "USB"), cam(4, "USB")];
+        let quer = |n: &str, i| camera_preferida(&lista, Some(&(n.to_string(), i)));
+        assert_eq!(quer("USB", 4), Some(4));
+        assert_eq!(quer("USB", 7), Some(2), "same camera, another port");
+        assert_eq!(quer("Unplugged", 2), Some(0));
+        assert_eq!(camera_preferida(&lista, None), Some(0));
+        assert_eq!(camera_preferida(&[], None), None);
     }
 
     #[test]
@@ -245,7 +308,7 @@ mod tests {
     }
 
     /// Diagnóstico com o áudio de verdade da máquina (não roda no CI):
-    /// `cargo test -p lincast-chat enumera_real -- --ignored --nocapture`.
+    /// `cargo test -p linchat enumera_real -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn enumera_real() {
@@ -273,7 +336,7 @@ mod tests {
     }
 
     /// Troca de microfone com a gravação rodando, como no meio da chamada:
-    /// `cargo test -p lincast-chat troca_mic_real -- --ignored --nocapture`.
+    /// `cargo test -p linchat troca_mic_real -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn troca_mic_real() {

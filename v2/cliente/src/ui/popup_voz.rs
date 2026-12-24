@@ -3,11 +3,12 @@
 //! saída (lista ao lado), volumes do sistema, nível do microfone ao vivo,
 //! "Desativar áudio" e o atalho para as configurações de voz.
 
-use iced::widget::{Column, button, column, container, row, space, svg, text};
-use iced::{Alignment, Background, Border, Color, Element, Length};
+use crate::ui::fluido::{button, interruptor};
+use iced::widget::{Column, column, container, row, space, svg, text};
+use iced::{Alignment, Background, Border, Element, Length};
 
 use crate::dispositivos::DispositivoAudio;
-use crate::ui::configuracoes::{interruptor, nome_de_dispositivo, slider_volume};
+use crate::ui::configuracoes::{nome_de_dispositivo, slider_volume};
 use crate::{Msg, fraco, icones, tema, ui};
 
 /// Largura de cada cartão (o principal e a lista de dispositivos ao lado).
@@ -44,24 +45,10 @@ fn nome_escolhido(lista: &[DispositivoAudio], sel: Option<&str>) -> String {
 }
 
 fn cartao<'a>(corpo: Column<'a, Msg>) -> Element<'a, Msg> {
-    let c = tema::cores();
     container(corpo)
         .padding(6)
         .width(LARGURA)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(c.lateral)),
-            border: Border {
-                color: c.borda,
-                width: 1.0,
-                radius: tema::RAIO_GRANDE.into(),
-            },
-            shadow: iced::Shadow {
-                color: Color::from_rgba(0.0, 0.0, 0.0, 0.4),
-                offset: iced::Vector::new(0.0, 4.0),
-                blur_radius: 14.0,
-            },
-            ..Default::default()
-        })
+        .style(tema::flutuante)
         .into()
 }
 

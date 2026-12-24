@@ -1,11 +1,11 @@
-# Maintainer: Val <val@lincast.org>
-pkgname=lincast-chat
-pkgver=0.1.0
+# Maintainer: LinCastr <https://github.com/LinCastr>
+pkgname=linchat
+pkgver=1.0.0
 pkgrel=1
 pkgdesc="Fast, low-latency native VoIP and screen sharing client for Linux"
 arch=('x86_64')
-url="https://github.com/LinCastr/lincast-chat"
-license=('AGPL-3.0-or-later')
+url="https://github.com/LinCastr/linchat"
+license=('GPL-3.0-only')
 depends=(
     'glibc'
     'gcc-libs'
@@ -31,7 +31,7 @@ build() {
 
 check() {
     cd "$srcdir/$pkgname-$pkgver"
-    desktop-file-validate lincast-chat.desktop
+    desktop-file-validate linchat.desktop
     cargo test --manifest-path v2/Cargo.toml
 }
 

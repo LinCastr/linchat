@@ -1,12 +1,11 @@
 //! Módulo de perfil próprio e visualização de perfis alheios (S5).
 
-use iced::widget::{
-    button, column, container, image, row, scrollable, space, stack, svg, text, text_input,
-};
+use crate::ui::fluido::{button, scrollable};
+use iced::widget::{column, container, image, row, space, stack, svg, text, text_input};
 use iced::{Alignment, Color, ContentFit, Element, Length};
 
 use crate::api::{CartaoPerfil, PerfilCompleto};
-use crate::{Msg, destaque, fraco, icones, negrito, tema, texto_perigo};
+use crate::{Msg, fraco, icones, negrito, tema, texto_perigo};
 
 /// Paleta de cores predefinidas para nome e perfil.
 pub const CORES_PALETA: &[(&str, &str)] = &[
@@ -20,36 +19,15 @@ pub const CORES_PALETA: &[(&str, &str)] = &[
     ("Ciano", "#06b6d4"),
 ];
 
-/// Converte string hexadecimal (#RRGGBB) em `Color`.
-pub fn parse_hex_color(hex: &str) -> Option<Color> {
-    let limpo = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
-    if limpo.len() != 6 {
-        return None;
-    }
-    let r = u8::from_str_radix(&limpo[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&limpo[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&limpo[4..6], 16).ok()?;
-    Some(Color::from_rgb8(r, g, b))
-}
-
-/// Aba selecionada no gerenciamento de conta/perfil.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum AbaPerfil {
-    #[default]
-    Perfil,
-    Seguranca,
-}
+pub use crate::tema::parse_hex as parse_hex_color;
 
 /// Estado do formulário de edição do próprio perfil e segurança.
 #[derive(Debug, Clone, Default)]
 pub struct EdicaoPerfil {
-    pub aba: AbaPerfil,
     pub nome: String,
     pub bio: String,
     pub cor: Option<String>,
     pub status: String,
-    /// A prévia mostra a aba "Atividade" em vez de "Mural".
-    pub previa_atividade: bool,
     pub salvando: bool,
     pub erro: Option<String>,
     pub sucesso: Option<String>,
@@ -66,7 +44,6 @@ pub struct EdicaoPerfil {
     pub jogos: crate::ui::jogos_perfil::EdicaoJogos,
 }
 
-/// Renderiza o cartão público de perfil de outro usuário.
 /// Como o perfil aberto se relaciona comigo.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Relacao {
@@ -77,9 +54,19 @@ pub enum Relacao {
     Nenhuma,
 }
 
-/// Estado da janela de perfil aberta (mural carregado, rascunho do recado).
+/// Tabs on the right side of the profile window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AbaVer {
+    #[default]
+    Jogos,
+    Atividade,
+    Mural,
+}
+
+/// Window of someone's profile (or mine).
 #[derive(Debug, Clone, Default)]
 pub struct EstadoVerPerfil {
+    pub aba: AbaVer,
     pub recados: Vec<crate::api::Recado>,
     pub carregando: bool,
     pub rascunho: String,
@@ -96,50 +83,143 @@ fn data_curta(ms: i64) -> String {
         .unwrap_or_default()
 }
 
-fn aviso_so_amigos<'a>(texto: &'static str) -> Element<'a, Msg> {
-    container(text(texto).size(12).style(fraco))
-        .padding([10, 16])
-        .into()
+/// "1 de set. de 2026".
+pub fn data_membro(ms: i64) -> String {
+    use chrono::Datelike;
+    const MESES: [&str; 12] = [
+        "jan.", "fev.", "mar.", "abr.", "mai.", "jun.", "jul.", "ago.", "set.", "out.", "nov.",
+        "dez.",
+    ];
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|d| d.with_timezone(&chrono::Local))
+        .map(|d| {
+            format!(
+                "{} de {} de {}",
+                d.day(),
+                MESES[d.month0() as usize],
+                d.year()
+            )
+        })
+        .unwrap_or_default()
 }
 
-/// Cartão de seção da tela de perfil (fundo elevado, título pequeno).
-fn secao_perfil<'a>(titulo: String, corpo: Element<'a, Msg>) -> Element<'a, Msg> {
+fn aviso_so_amigos<'a>(texto: &'static str) -> Element<'a, Msg> {
+    vazio(icones::amigos(), texto)
+}
+
+/// Empty state of a tab: big faded icon and one line.
+fn vazio<'a>(icone: svg::Handle, texto: &'static str) -> Element<'a, Msg> {
     let c = tema::cores();
-    container(column![text(titulo).size(12).font(negrito()).style(fraco), corpo].spacing(10))
-        .padding(14)
+    container(
+        column![
+            crate::ui::efeitos::ico(icone, 40.0, c.forte),
+            text(texto).size(14).style(fraco).center(),
+        ]
+        .spacing(12)
+        .align_x(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([56, 24])
+    .align_x(Alignment::Center)
+    .into()
+}
+
+/// Block of the profile window: title, optional hint and content.
+pub(crate) fn bloco_perfil<'a>(
+    titulo: String,
+    dica: Option<String>,
+    corpo: Element<'a, Msg>,
+) -> Element<'a, Msg> {
+    let c = tema::cores();
+    let mut cab = column![text(titulo).size(14).font(negrito())].spacing(1);
+    if let Some(d) = dica {
+        cab = cab.push(text(d).size(12).style(fraco));
+    }
+    container(column![cab, corpo].spacing(12))
+        .padding(16)
         .width(Length::Fill)
         .style(move |_| container::Style {
             background: Some(iced::Background::Color(c.elevado)),
-            border: iced::Border {
-                radius: tema::RAIO_GRANDE.into(),
-                ..Default::default()
-            },
+            border: iced::border::rounded(tema::RAIO_GRANDE),
             ..Default::default()
         })
         .into()
 }
 
-/// Perfil de outra pessoa (ou o meu): uma tela grande só, com tudo junto —
-/// à esquerda identidade, bio e amigos em comum; à direita atividade, jogos e mural.
+/// Icon and color of each badge the server knows how to give.
+fn icone_insignia(id: &str) -> (svg::Handle, Color) {
+    match id {
+        "veterano" => (icones::escudo_ok(), Color::from_rgb8(0x5b, 0xb8, 0xff)),
+        "dono-de-grupo" => (icones::coroa(), Color::from_rgb8(0xf0, 0xb2, 0x32)),
+        "colecionador" => (icones::controle(), Color::from_rgb8(0xb4, 0x8c, 0xff)),
+        "wordle" => (icones::grade_3x3(), Color::from_rgb8(0x4f, 0xc7, 0x7a)),
+        "popular" => (icones::amigos(), Color::from_rgb8(0xff, 0x7a, 0xb8)),
+        _ => (icones::estrela(), Color::from_rgb8(0xf0, 0xb2, 0x32)),
+    }
+}
+
+/// Row of badges in a dark pill; the name shows up on hover.
+pub(crate) fn insignias<'a>(lista: &'a [crate::api::Insignia]) -> Element<'a, Msg> {
+    let c = tema::cores();
+    let mut linha = row![].spacing(6).align_y(Alignment::Center);
+    for i in lista {
+        let (icone, cor) = icone_insignia(&i.id);
+        let cor = if tema::luminancia(c.fundo) > 0.5 {
+            tema::mistura(cor, Color::BLACK, 0.3)
+        } else {
+            cor
+        };
+        let mut dica = column![text(&i.nome).size(12).font(negrito())].spacing(1);
+        if !i.detalhe.is_empty() {
+            dica = dica.push(text(&i.detalhe).size(11).style(fraco));
+        }
+        linha = linha.push(
+            iced::widget::tooltip(
+                crate::ui::efeitos::ico(icone, 17.0, cor),
+                container(dica).padding([6, 10]).style(tema::dica),
+                iced::widget::tooltip::Position::Top,
+            )
+            .gap(8),
+        );
+    }
+    container(linha)
+        .padding([4, 7])
+        .style(move |_| container::Style {
+            background: Some(iced::Background::Color(tema::veu(c.texto, 0.07))),
+            border: iced::border::rounded(tema::RAIO),
+            ..Default::default()
+        })
+        .into()
+}
+
+/// Big profile window: a loose card with who the person is on the left, and
+/// games, activity and wall in tabs on the right.
 pub fn modal_perfil_usuario<'a>(
     perfil: &'a PerfilCompleto,
     relacao: Relacao,
     ver: &'a EstadoVerPerfil,
     meu_uid: &'a str,
+    foto_de: &dyn Fn(&str) -> Option<String>,
 ) -> Element<'a, Msg> {
+    use crate::ui::efeitos;
+    const LARG_CARTAO: f32 = 344.0;
+    const ALT: f32 = 640.0;
+    const MARGEM: f32 = 32.0;
+    const ALT_BANNER: f32 = 124.0;
+    const FOTO: f32 = 104.0;
+
     let cartao: &CartaoPerfil = perfil;
     let c = tema::cores();
-
     let cor_perfil = cartao
         .cor
         .as_deref()
         .and_then(parse_hex_color)
-        .unwrap_or_else(|| tema::cor_de_avatar(&cartao.uid));
+        .unwrap_or_else(|| crate::avatar::cor_da_pessoa(&cartao.uid, cartao.avatar.as_deref()));
     let status_str = cartao.status.as_deref().unwrap_or("online");
-    let status_rotulo = crate::ui::status::rotulo_status(status_str);
-    let cor_status = crate::ui::status::cor_status(status_str, &c);
+    let escolha = crate::cosmeticos::de(&cartao.uid);
+    let topo_redondo = iced::border::top(tema::RAIO_GRANDE);
 
-    // --- Coluna da esquerda -------------------------------------------------
+    // --- Card -----------------------------------------------------------------
     let fundo_banner: Element<'a, Msg> = match cartao
         .banner_url
         .as_deref()
@@ -147,349 +227,291 @@ pub fn modal_perfil_usuario<'a>(
     {
         Some(h) => image(h)
             .width(Length::Fill)
-            .height(150)
+            .height(ALT_BANNER)
             .content_fit(ContentFit::Cover)
+            .border_radius(topo_redondo)
             .into(),
         None => container(space())
             .width(Length::Fill)
-            .height(150)
+            .height(ALT_BANNER)
             .style(move |_| container::Style {
                 background: Some(iced::Background::Color(cor_perfil)),
+                border: iced::Border {
+                    radius: topo_redondo,
+                    ..Default::default()
+                },
                 ..Default::default()
             })
             .into(),
     };
-    let banner_clicavel: Element<'a, Msg> =
-        if let Some(url) = cartao.banner_url.as_ref().filter(|u| !u.trim().is_empty()) {
-            button(fundo_banner)
-                .padding(0)
-                .style(tema::botao_transparente)
-                .on_press(Msg::AbreFoto {
-                    url: url.clone(),
-                    titulo: format!("Banner de {}", cartao.name),
-                })
-                .into()
-        } else {
-            fundo_banner
-        };
-
-    let escolha = crate::cosmeticos::de(&cartao.uid);
-    let avatar_base = container(crate::ui::avatar::avatar_com(
-        cartao.avatar.as_deref(),
-        &cartao.uid,
-        &cartao.name,
-        96.0,
-        Some(status_str),
-        c.lateral,
-        escolha.decoracao.as_ref().map(|x| x.arquivo.as_str()),
-        true,
-    ))
-    .padding(5)
-    .style(move |_| container::Style {
-        background: Some(iced::Background::Color(c.lateral)),
-        border: iced::Border {
-            radius: 56.0.into(),
+    let abre_foto = |conteudo: Element<'a, Msg>, url: Option<&String>, titulo: String| match url
+        .filter(|u| !u.trim().is_empty())
+    {
+        Some(url) => button(conteudo)
+            .padding(0)
+            .style(tema::botao_transparente)
+            .on_press(Msg::AbreFoto {
+                url: url.clone(),
+                titulo,
+            })
+            .into(),
+        None => conteudo,
+    };
+    let banner = abre_foto(
+        fundo_banner,
+        cartao.banner_url.as_ref(),
+        format!("Banner de {}", cartao.name),
+    );
+    // The ring around the picture is the card's own color, so it looks cut out
+    // of the banner; with a themed (gradient) card it would show as a disc.
+    let anel = if escolha.tema.is_some() {
+        Color::TRANSPARENT
+    } else {
+        c.elevado
+    };
+    let foto = abre_foto(
+        container(crate::ui::avatar::avatar_com(
+            cartao.avatar.as_deref(),
+            &cartao.uid,
+            &cartao.name,
+            FOTO,
+            Some(status_str),
+            c.elevado,
+            escolha.decoracao.as_ref().map(|x| x.arquivo.as_str()),
+            true,
+        ))
+        .padding(6)
+        .style(move |_| container::Style {
+            background: Some(iced::Background::Color(anel)),
+            border: iced::border::rounded(FOTO),
             ..Default::default()
-        },
-        ..Default::default()
-    });
-
-    let avatar_clicavel: Element<'a, Msg> =
-        if let Some(url) = cartao.avatar.as_ref().filter(|u| !u.trim().is_empty()) {
-            button(avatar_base)
-                .padding(0)
-                .style(tema::botao_transparente)
-                .on_press(Msg::AbreFoto {
-                    url: url.clone(),
-                    titulo: format!("Avatar de {}", cartao.name),
-                })
-                .into()
-        } else {
-            avatar_base.into()
-        };
-
+        })
+        .into(),
+        cartao.avatar.as_ref(),
+        format!("Avatar de {}", cartao.name),
+    );
     let topo = stack![
-        column![banner_clicavel, space().height(52)],
-        container(avatar_clicavel).padding(iced::Padding {
-            top: 98.0,
-            left: 20.0,
+        column![banner, space().height(62)],
+        container(foto).padding(iced::Padding {
+            top: ALT_BANNER - 58.0,
+            left: 18.0,
             ..Default::default()
         }),
     ];
 
-    let mut identidade = column![
-        row![
-            crate::ui::nome::nome(
-                &cartao.name,
-                escolha.nome.as_ref(),
-                24.0,
-                c.texto,
-                negrito()
-            ),
-            if cartao.em_chamada {
-                container(text("Na chamada").size(11).style(destaque)).padding([2, 6])
-            } else {
-                container(space().width(0))
-            }
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
-        text(format!("@{}", cartao.usuario)).size(14).style(fraco),
-        row![
-            container(space().width(10).height(10)).style(move |_| container::Style {
-                background: Some(iced::Background::Color(cor_status)),
-                border: iced::Border {
-                    radius: 5.0.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }),
-            text(status_rotulo).size(12).style(fraco),
-        ]
+    let mut usuario = row![text(&cartao.usuario).size(14)]
         .spacing(6)
-        .align_y(Alignment::Center),
-    ]
-    .spacing(4);
-
-    if !perfil.insignias.is_empty() {
-        let mut chips = row![].spacing(6).align_y(Alignment::Center);
-        for i in &perfil.insignias {
-            chips = chips.push(
-                container(text(&i.nome).size(11).style(destaque))
-                    .padding([2, 8])
-                    .style(move |_| container::Style {
-                        background: Some(iced::Background::Color(c.elevado)),
-                        border: iced::Border {
-                            color: c.borda,
-                            width: 1.0,
-                            radius: 10.0.into(),
-                        },
-                        ..Default::default()
-                    }),
-            );
-        }
-        identidade = identidade.push(space().height(4)).push(chips.wrap());
-    }
-
-    let botao = |rotulo: &'static str, msg: Option<Msg>| {
-        button(text(rotulo).size(13))
-            .padding([7, 14])
-            .style(tema::botao_secundario)
-            .on_press_maybe(msg)
-    };
-    let mensagem = Msg::AbreDm {
-        uid: cartao.uid.clone(),
-        nome: cartao.name.clone(),
-        ligar: false,
-    };
-    let acoes = match relacao {
-        Relacao::Eu => row![
-            button(text("Editar perfil").size(13))
-                .padding([7, 14])
-                .style(tema::botao_primario)
-                .on_press(Msg::AbreEditarPerfil)
-        ],
-        Relacao::Amigo => row![botao("Mensagem", Some(mensagem))],
-        Relacao::PedidoEnviado => row![
-            botao("Mensagem", Some(mensagem)),
-            botao("Pedido enviado", None),
-        ],
-        Relacao::PedidoRecebido => row![
-            botao("Mensagem", Some(mensagem)),
-            botao("Pedido recebido: veja em Amigos", None),
-        ],
-        Relacao::Nenhuma => row![
-            botao("Mensagem", Some(mensagem)),
-            botao(
-                "Adicionar aos amigos",
-                Some(Msg::EnviaPedidoAmigoPorNome(cartao.usuario.clone())),
-            ),
-        ],
-    }
-    .spacing(8)
-    .align_y(Alignment::Center);
-
-    let mut esquerda = column![
-        container(identidade).padding([0, 20]),
-        container(acoes).padding([0, 20])
-    ]
-    .spacing(12);
-
-    let bio = cartao
-        .bio
-        .as_deref()
-        .filter(|b| !b.trim().is_empty())
-        .unwrap_or("Sem descrição.");
-    let mut sobre = column![
-        text("Sobre mim").size(12).font(negrito()).style(fraco),
-        text(bio).size(13),
-    ]
-    .spacing(4);
-    if let Some(ms) = perfil.criada_em {
-        sobre = sobre
-            .push(space().height(6))
-            .push(text("Membro desde").size(12).font(negrito()).style(fraco))
-            .push(text(data_curta(ms)).size(13));
-    }
-    for i in &perfil.insignias {
-        sobre = sobre.push(
-            text(format!("{}: {}", i.nome, i.detalhe))
-                .size(11)
+        .align_y(Alignment::Center);
+    if cartao.em_chamada {
+        usuario = usuario
+            .push(text("•").size(14).style(fraco))
+            .push(efeitos::ico(icones::chamada(), 13.0, c.sucesso_forte))
+            .push(text("Em uma chamada").size(13).color(c.sucesso_forte));
+    } else {
+        usuario = usuario.push(text("•").size(14).style(fraco)).push(
+            text(crate::ui::status::rotulo_status(status_str))
+                .size(13)
                 .style(fraco),
         );
     }
-    esquerda = esquerda.push(container(sobre).padding([0, 20]));
-
-    if perfil.amigo_de_mim && relacao != Relacao::Eu {
-        let corpo: Element<'a, Msg> = if perfil.mutuos.is_empty() {
-            text("Vocês não têm amigos em comum.")
-                .size(12)
-                .style(fraco)
-                .into()
-        } else {
-            let mut col = column![].spacing(4);
-            for m in &perfil.mutuos {
-                col = col.push(
-                    button(
-                        row![
-                            text(&m.name).size(13).font(negrito()),
-                            text(format!("@{}", m.usuario)).size(11).style(fraco),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([4, 8])
-                    .width(Length::Fill)
-                    .style(tema::botao_secundario)
-                    .on_press(Msg::AbrePerfilUsuario(m.usuario.clone())),
-                );
-            }
-            col.into()
-        };
-        esquerda = esquerda.push(
-            container(secao_perfil(
-                format!("Amigos em comum · {}", perfil.mutuos.len()),
-                corpo,
-            ))
-            .padding([0, 20]),
-        );
+    let mut info = column![
+        crate::ui::nome::nome(
+            &cartao.name,
+            escolha.nome.as_ref(),
+            24.0,
+            c.texto,
+            negrito()
+        ),
+        usuario,
+    ]
+    .spacing(3);
+    if !perfil.insignias.is_empty() {
+        info = info
+            .push(space().height(4))
+            .push(insignias(&perfil.insignias));
     }
 
-    let fundo_esq = crate::ui::loja::fundo_do_cartao(&escolha);
-    let esquerda = container(crate::ui::loja::com_efeito(
-        column![topo, esquerda]
-            .spacing(0)
-            .height(Length::Fill)
+    let com_icone = |icone: svg::Handle, rotulo: &'static str, cor: Color| {
+        row![efeitos::ico(icone, 16.0, cor), text(rotulo).size(14)]
+            .spacing(8)
+            .align_y(Alignment::Center)
+    };
+    let principal: Element<'a, Msg> = match relacao {
+        Relacao::Eu => button(com_icone(icones::lapis(), "Editar perfil", Color::WHITE))
+            .padding([8, 14])
+            .style(tema::botao_primario)
+            .on_press(Msg::AbreEditarPerfil)
             .into(),
-        &escolha,
-    ))
-    .width(380)
-    .height(Length::Fill)
-    .clip(true)
-    .style(move |_| container::Style {
-        background: Some(fundo_esq),
-        ..Default::default()
-    });
-
-    // --- Coluna da direita ----------------------------------------------------
-    let mut direita = column![].spacing(12).width(Length::Fill);
-    if let Some(bloco) = cartao
-        .atividade
-        .as_ref()
-        .and_then(crate::ui::painel::bloco_atividade)
-    {
-        direita = direita.push(bloco);
-    }
-    if perfil.amigo_de_mim {
-        direita = direita.push(secao_perfil(
-            "Jogos".into(),
-            crate::ui::jogos_perfil::blocos(&perfil.listas, false),
-        ));
-        if !perfil.jogos.is_empty() {
-            let mut col = column![].spacing(6);
-            for j in perfil.jogos.iter().take(30) {
-                col = col.push(
-                    row![
-                        svg(icones::controle()).width(14).height(14),
-                        text(&j.nome).size(13).width(Length::Fill),
-                        text(format!(
-                            "{} · {} dia{}",
-                            data_curta(j.ultima),
-                            j.dias,
-                            if j.dias == 1 { "" } else { "s" }
-                        ))
-                        .size(11)
-                        .style(fraco),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                );
-            }
-            direita = direita.push(secao_perfil(
-                format!("Jogados recentemente · {}", perfil.jogos.len()),
-                col.into(),
+        _ => button(com_icone(icones::mensagem(), "Mensagem", Color::WHITE))
+            .padding([8, 14])
+            .style(tema::botao_primario)
+            .on_press(Msg::AbreDm {
+                uid: cartao.uid.clone(),
+                nome: cartao.name.clone(),
+                ligar: false,
+            })
+            .into(),
+    };
+    let quadrado = |icone: svg::Handle, dica: &'static str, msg: Option<Msg>| {
+        efeitos::com_dica(
+            button(efeitos::ico(icone, 18.0, c.texto))
+                .padding([8, 9])
+                .style(tema::botao_secundario)
+                .on_press_maybe(msg),
+            dica,
+            iced::widget::tooltip::Position::Top,
+        )
+    };
+    let mut acoes = row![principal].spacing(8).align_y(Alignment::Center);
+    match relacao {
+        Relacao::Eu => {
+            acoes = acoes.push(quadrado(
+                icones::brilho(),
+                "Personalizar perfil",
+                Some(Msg::AbreLoja(None)),
             ));
         }
-        // Mural
-        let sou_dono = relacao == Relacao::Eu;
-        let mut col = column![].spacing(8);
-        let enviar = (!ver.rascunho.trim().is_empty()).then_some(Msg::EnviaRecado);
-        col = col.push(
-            row![
-                text_input("Deixe um recado (até 200 letras)", &ver.rascunho)
-                    .on_input(Msg::RascunhoRecado)
-                    .on_submit_maybe(enviar.clone())
-                    .padding(8)
-                    .size(13)
-                    .style(tema::campo),
-                button(text("Enviar").size(12))
-                    .padding([8, 14])
-                    .style(tema::botao_primario)
-                    .on_press_maybe(enviar),
+        Relacao::Nenhuma => {
+            acoes = acoes.push(quadrado(
+                icones::usuario_mais(),
+                "Adicionar aos amigos",
+                Some(Msg::EnviaPedidoAmigoPorNome(cartao.usuario.clone())),
+            ));
+        }
+        Relacao::PedidoEnviado => {
+            acoes = acoes.push(quadrado(icones::relogio(), "Pedido enviado", None));
+        }
+        Relacao::PedidoRecebido => {
+            acoes = acoes.push(quadrado(
+                icones::relogio(),
+                "Pedido recebido: responda em Amigos",
+                None,
+            ));
+        }
+        Relacao::Amigo => {}
+    }
+    acoes = acoes.push(quadrado(
+        icones::reticencias(),
+        "Mais",
+        Some(Msg::AbreMenuPessoa {
+            uid: cartao.uid.clone(),
+            usuario: Some(cartao.usuario.clone()),
+            nome: cartao.name.clone(),
+        }),
+    ));
+
+    let rotulo = |t: &'static str| text(t).size(12).style(fraco);
+    let mut sobre = column![].spacing(18);
+    if let Some(b) = cartao.bio.as_deref().filter(|b| !b.trim().is_empty()) {
+        sobre = sobre.push(column![rotulo("Bio"), text(b.trim()).size(14)].spacing(4));
+    }
+    if let Some(ms) = perfil.criada_em {
+        sobre =
+            sobre.push(column![rotulo("Membro desde"), text(data_membro(ms)).size(14)].spacing(4));
+    }
+    if perfil.amigo_de_mim && relacao != Relacao::Eu && !perfil.mutuos.is_empty() {
+        let mut lista = column![].spacing(2);
+        for m in &perfil.mutuos {
+            lista = lista.push(
+                button(
+                    row![
+                        crate::ui::avatar::avatar_com(
+                            m.avatar.as_deref(),
+                            &m.uid,
+                            &m.name,
+                            28.0,
+                            None,
+                            c.elevado,
+                            None,
+                            false,
+                        ),
+                        text(&m.name).size(14),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 6])
+                .width(Length::Fill)
+                .style(tema::item_de_lista)
+                .on_press(Msg::AbrePerfilUsuario(m.usuario.clone())),
+            );
+        }
+        sobre = sobre.push(
+            column![
+                text(format!("Amigos em comum: {}", perfil.mutuos.len()))
+                    .size(12)
+                    .style(fraco),
+                lista
             ]
             .spacing(6),
         );
-        if let Some(e) = &ver.erro {
-            col = col.push(text(e).size(11).style(texto_perigo));
-        }
-        if ver.carregando {
-            col = col.push(text("Carregando...").size(11).style(fraco));
-        } else if ver.recados.is_empty() {
-            col = col.push(text("Nenhum recado ainda.").size(12).style(fraco));
-        }
-        for r in &ver.recados {
-            let pode_apagar = sou_dono || r.de == meu_uid;
-            let mut linha = row![
-                column![
-                    text(format!("{} · {}", r.de_nome, data_curta(r.ts)))
-                        .size(11)
-                        .style(fraco),
-                    text(&r.texto).size(13),
-                ]
-                .spacing(2)
-                .width(Length::Fill),
-            ]
-            .align_y(Alignment::Center);
-            if pode_apagar {
-                linha = linha.push(
-                    button(svg(icones::fechar()).width(12).height(12))
-                        .padding([3, 5])
-                        .style(tema::botao_secundario)
-                        .on_press(Msg::ApagaRecado(r.id.clone())),
-                );
-            }
-            col = col.push(linha);
-        }
-        direita = direita.push(secao_perfil("Mural".into(), col.into()));
-    } else {
-        direita = direita.push(aviso_so_amigos(
-            "Jogos, mural e amigos em comum são só para amigos.",
-        ));
     }
 
+    let miolo = scrollable(container(column![info, acoes, sobre].spacing(18)).padding(
+        iced::Padding {
+            top: 2.0,
+            right: 24.0,
+            bottom: 24.0,
+            left: 24.0,
+        },
+    ))
+    .style(tema::rolagem)
+    .height(Length::Fill);
+    let fundo = crate::ui::loja::fundo_do_cartao(&escolha);
+    let cartao_solto: Element<'a, Msg> = container(crate::ui::loja::com_efeito(
+        column![topo, miolo].height(Length::Fill).into(),
+        &escolha,
+    ))
+    .width(LARG_CARTAO)
+    .height(Length::Fill)
+    .clip(true)
+    .style(move |_| container::Style {
+        background: Some(fundo),
+        border: iced::border::rounded(tema::RAIO_GRANDE),
+        shadow: iced::Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.25),
+            offset: iced::Vector::new(0.0, 4.0),
+            blur_radius: 18.0,
+        },
+        ..Default::default()
+    })
+    .into();
+
+    // --- Tabs -------------------------------------------------------------------
+    let painel: Element<'a, Msg> = if !perfil.amigo_de_mim {
+        aviso_so_amigos("Jogos, mural e amigos em comum aparecem só para amigos.")
+    } else {
+        match ver.aba {
+            AbaVer::Jogos => crate::ui::jogos_perfil::blocos(&perfil.listas, false),
+            AbaVer::Atividade => aba_atividade(perfil),
+            AbaVer::Mural => aba_mural(perfil, ver, relacao == Relacao::Eu, meu_uid, foto_de),
+        }
+    };
+    let direita = column![
+        efeitos::abas(
+            "perfil",
+            &[
+                ("Jogos", AbaVer::Jogos),
+                ("Atividade", AbaVer::Atividade),
+                ("Mural", AbaVer::Mural),
+            ],
+            ver.aba,
+            Msg::TrocaAbaVerPerfil,
+        ),
+        scrollable(container(painel).padding(iced::Padding {
+            top: 16.0,
+            right: 14.0,
+            bottom: 24.0,
+            left: 0.0,
+        }))
+        .style(tema::rolagem)
+        .height(Length::Fill),
+    ]
+    .width(Length::Fill);
+
     let fechar = container(
-        button(svg(icones::fechar()).width(14).height(14))
-            .padding([6, 8])
+        button(efeitos::ico(icones::fechar(), 18.0, c.texto_medio))
+            .padding(7)
             .style(tema::botao_secundario)
             .on_press(Msg::FechaModalPerfil),
     )
@@ -498,823 +520,422 @@ pub fn modal_perfil_usuario<'a>(
     .padding(10);
 
     let corpo = row![
-        esquerda,
-        container(
-            // Topo com espaço para o X (antes ele ficava em cima do primeiro cartão).
-            iced::widget::scrollable(container(direita).padding(iced::Padding {
-                top: 52.0,
-                right: 20.0,
-                bottom: 16.0,
-                left: 20.0,
-            }))
-            .height(Length::Fill)
-        )
-        .width(Length::Fill)
-        .height(Length::Fill),
+        container(cartao_solto).padding(iced::Padding {
+            top: MARGEM,
+            right: 0.0,
+            bottom: MARGEM,
+            left: MARGEM,
+        }),
+        container(direita)
+            .width(Length::Fill)
+            .padding(iced::Padding {
+                top: MARGEM + 6.0,
+                right: 26.0,
+                bottom: 0.0,
+                left: 28.0,
+            }),
     ];
     let janela: Element<'a, Msg> = container(stack![corpo, fechar])
-        .width(1000)
-        .height(640)
+        .width(940)
+        .height(ALT)
         .clip(true)
-        .style(tema::painel_lateral)
+        .style(move |_| container::Style {
+            background: Some(iced::Background::Color(c.fundo)),
+            text_color: Some(c.texto),
+            border: iced::border::rounded(16),
+            shadow: tema::sombra(),
+            ..Default::default()
+        })
         .into();
-    // A moldura vai sobre a coluna da esquerda, presa na borda de cima do
-    // banner e passando para fora da janela (por isso fora do recorte dela).
-    let area_da_esquerda: Element<'a, Msg> = space().width(380).height(640).into();
+    // The frame sits on top of the card's upper edge and may spill out of the
+    // window, so it lives outside the window's clip.
+    let area_do_cartao: Element<'a, Msg> =
+        space().width(LARG_CARTAO).height(ALT - 2.0 * MARGEM).into();
     stack![
         janela,
-        crate::ui::loja::com_moldura(area_da_esquerda, &escolha)
+        container(crate::ui::loja::com_moldura(area_do_cartao, &escolha)).padding(iced::Padding {
+            top: MARGEM,
+            left: MARGEM,
+            ..Default::default()
+        })
     ]
     .into()
 }
 
-/// Renderiza o modal de edição do próprio perfil e configurações de segurança da conta.
-#[allow(dead_code)]
-pub fn modal_editar_meu_perfil<'a>(
-    estado: &'a EdicaoPerfil,
-    usuario: &'a str,
-    eh_local: bool,
-    tem_avatar: bool,
-    tem_banner: bool,
+fn aba_atividade<'a>(perfil: &'a PerfilCompleto) -> Element<'a, Msg> {
+    let c = tema::cores();
+    let mut col = column![].spacing(12).width(Length::Fill);
+    let agora = perfil
+        .cartao
+        .atividade
+        .as_ref()
+        .and_then(crate::ui::painel::bloco_atividade);
+    if agora.is_none() && perfil.jogos.is_empty() {
+        return vazio(icones::controle(), "Nada por aqui ainda.");
+    }
+    if let Some(bloco) = agora {
+        col = col.push(bloco);
+    }
+    if !perfil.jogos.is_empty() {
+        let mut lista = column![].spacing(2);
+        for j in perfil.jogos.iter().take(30) {
+            lista = lista.push(
+                container(
+                    row![
+                        container(crate::ui::efeitos::ico(
+                            icones::controle(),
+                            18.0,
+                            c.texto_medio
+                        ))
+                        .padding(9)
+                        .style(move |_| container::Style {
+                            background: Some(iced::Background::Color(c.forte)),
+                            border: iced::border::rounded(tema::RAIO),
+                            ..Default::default()
+                        }),
+                        column![
+                            text(&j.nome).size(14).font(negrito()),
+                            text(format!(
+                                "Última vez em {} · {} dia{}",
+                                data_curta(j.ultima),
+                                j.dias,
+                                if j.dias == 1 { "" } else { "s" }
+                            ))
+                            .size(12)
+                            .style(fraco),
+                        ]
+                        .spacing(1),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 0]),
+            );
+        }
+        col = col.push(bloco_perfil(
+            "Jogados recentemente".into(),
+            None,
+            lista.into(),
+        ));
+    }
+    col.into()
+}
+
+fn aba_mural<'a>(
+    perfil: &'a PerfilCompleto,
+    ver: &'a EstadoVerPerfil,
+    sou_dono: bool,
+    meu_uid: &'a str,
+    foto_de: &dyn Fn(&str) -> Option<String>,
 ) -> Element<'a, Msg> {
     let c = tema::cores();
-
-    let titulo_linha = row![
-        svg(icones::configuracoes())
-            .width(16)
-            .height(16)
-            .style(tema::icone_cor(c.destaque)),
-        text(if estado.aba == AbaPerfil::Seguranca {
-            "Configurações da Conta"
-        } else {
-            "Editar Perfil"
-        })
-        .size(16)
-        .font(negrito()),
-        space().width(Length::Fill),
-        button(svg(icones::fechar()).width(14).height(14))
-            .padding([4, 6])
-            .style(tema::botao_secundario)
-            .on_press(Msg::FechaModalPerfil),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-
-    let divisor = || {
-        container(space().height(1))
-            .width(Length::Fill)
-            .style(move |_| container::Style {
-                background: Some(iced::Background::Color(c.borda)),
-                ..Default::default()
-            })
+    let enviar = (!ver.rascunho.trim().is_empty()).then_some(Msg::EnviaRecado);
+    let convite = if sou_dono {
+        "Escreva no seu mural".to_string()
+    } else {
+        format!("Deixe um recado para {}", perfil.cartao.name)
     };
-
-    let seletor_abas = if eh_local {
+    let mut col = column![
         row![
-            button(text("Perfil").size(13).font(negrito()))
-                .padding([6, 12])
-                .style(if estado.aba == AbaPerfil::Perfil {
-                    tema::botao_primario
-                } else {
-                    tema::botao_secundario
-                })
-                .on_press(Msg::TrocaAbaPerfil(AbaPerfil::Perfil)),
-            button(text("Segurança e Senha").size(13).font(negrito()))
-                .padding([6, 12])
-                .style(if estado.aba == AbaPerfil::Seguranca {
-                    tema::botao_primario
-                } else {
-                    tema::botao_secundario
-                })
-                .on_press(Msg::TrocaAbaPerfil(AbaPerfil::Seguranca)),
+            text_input(&convite, &ver.rascunho)
+                .on_input(Msg::RascunhoRecado)
+                .on_submit_maybe(enviar.clone())
+                .padding([10, 12])
+                .size(14)
+                .style(tema::campo),
+            button(crate::ui::efeitos::ico(
+                icones::enviar(),
+                18.0,
+                Color::WHITE
+            ))
+            .padding([10, 12])
+            .style(tema::botao_primario)
+            .on_press_maybe(enviar),
         ]
         .spacing(8)
         .align_y(Alignment::Center)
-    } else {
-        row![]
-    };
-
-    let mut col = column![titulo_linha].spacing(12).width(420);
-    if eh_local {
-        col = col.push(seletor_abas);
-    }
-
-    match estado.aba {
-        AbaPerfil::Perfil => {
-            let mut botoes_cores = row![].spacing(6).align_y(Alignment::Center);
-            for (nome_cor, hex) in CORES_PALETA {
-                let selecionado = estado.cor.as_deref().unwrap_or("") == *hex;
-                let cor_bg = parse_hex_color(hex).unwrap_or(c.destaque);
-                let btn = button(text(*nome_cor).size(11))
-                    .padding([4, 8])
-                    .style(move |t, s| {
-                        let mut est = tema::botao_secundario(t, s);
-                        if selecionado {
-                            est.background = Some(iced::Background::Color(cor_bg));
-                            est.text_color = c.sobre_destaque;
-                        }
-                        est
-                    })
-                    .on_press(Msg::EscolheCorPerfil(hex.to_string()));
-                botoes_cores = botoes_cores.push(btn);
-            }
-
-            let acoes_avatar = row![
-                button(
-                    text(if tem_avatar {
-                        "Trocar foto de avatar"
-                    } else {
-                        "Adicionar avatar"
-                    })
-                    .size(12)
-                )
-                .padding([6, 10])
-                .style(tema::botao_secundario)
-                .on_press(Msg::AbreMenuMidia(true)),
-                if tem_avatar {
-                    button(text("Remover avatar").size(12))
-                        .padding([6, 10])
-                        .style(tema::botao_perigo)
-                        .on_press(Msg::RemoveAvatar)
-                } else {
-                    button(text("").size(0))
-                        .padding(0)
-                        .style(tema::botao_transparente)
-                }
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center);
-
-            let acoes_banner = row![
-                button(
-                    text(if tem_banner {
-                        "Trocar banner"
-                    } else {
-                        "Adicionar banner"
-                    })
-                    .size(12)
-                )
-                .padding([6, 10])
-                .style(tema::botao_secundario)
-                .on_press(Msg::AbreMenuMidia(false)),
-                if tem_banner {
-                    button(text("Remover banner").size(12))
-                        .padding([6, 10])
-                        .style(tema::botao_perigo)
-                        .on_press(Msg::RemoveBanner)
-                } else {
-                    button(text("").size(0))
-                        .padding(0)
-                        .style(tema::botao_transparente)
-                }
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center);
-
-            let rodape_acoes = row![
-                space().width(Length::Fill),
-                button(text("Cancelar").size(13))
-                    .padding([8, 14])
-                    .style(tema::botao_secundario)
-                    .on_press(Msg::FechaModalPerfil),
-                button(
-                    text(if estado.salvando {
-                        "Salvando..."
-                    } else {
-                        "Salvar alterações"
-                    })
-                    .size(13)
-                )
-                .padding([8, 14])
-                .style(tema::botao_primario)
-                .on_press_maybe(
-                    (!estado.salvando && !estado.nome.trim().is_empty())
-                        .then_some(Msg::SalvaMeuPerfil)
-                ),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center);
-
-            col = col
-                .push(
-                    column![
-                        text("Nome de exibição")
-                            .size(12)
-                            .font(negrito())
-                            .style(fraco),
-                        text_input("Seu nome de exibição", &estado.nome)
-                            .on_input(Msg::RascunhoNomePerfil)
-                            .padding(8)
-                            .size(13)
-                            .style(tema::campo),
-                        text(format!("Nome de usuário: @{usuario} (imutável)"))
-                            .size(11)
-                            .style(fraco),
-                    ]
-                    .spacing(4),
-                )
-                .push(
-                    column![
-                        text("Biografia / Recado")
-                            .size(12)
-                            .font(negrito())
-                            .style(fraco),
-                        text_input("Uma frase curta sobre você (máx. 140 letras)", &estado.bio)
-                            .on_input(Msg::RascunhoBioPerfil)
-                            .padding(8)
-                            .size(13)
-                            .style(tema::campo),
-                    ]
-                    .spacing(4),
-                )
-                .push(
-                    column![
-                        text("Cor do Perfil e Nome")
-                            .size(12)
-                            .font(negrito())
-                            .style(fraco),
-                        botoes_cores,
-                    ]
-                    .spacing(4),
-                )
-                .push(
-                    column![
-                        text("Avatar").size(12).font(negrito()).style(fraco),
-                        acoes_avatar,
-                    ]
-                    .spacing(4),
-                )
-                .push(
-                    column![
-                        text("Banner").size(12).font(negrito()).style(fraco),
-                        acoes_banner,
-                    ]
-                    .spacing(4),
-                )
-                .push(space().height(6))
-                .push(rodape_acoes);
-        }
-        AbaPerfil::Seguranca => {
-            let pode_trocar_senha = !estado.trocando_senha
-                && !estado.senha_atual.is_empty()
-                && estado.senha_nova.len() >= 8
-                && estado.senha_nova == estado.senha_nova_confirma;
-
-            let secao_senha = column![
-                text("Alterar Senha").size(14).font(negrito()),
-                text("A senha atual é exigida. Ao trocar, as outras sessões da sua conta serão desconectadas.")
-                    .size(12)
-                    .style(fraco),
-                column![
-                    text("Senha atual").size(12).font(negrito()).style(fraco),
-                    text_input("Sua senha atual", &estado.senha_atual)
-                        .secure(true)
-                        .on_input(Msg::RascunhoSenhaAtual)
-                        .padding(8)
-                        .size(13)
-                        .style(tema::campo),
-                ].spacing(4),
-                column![
-                    text("Nova senha").size(12).font(negrito()).style(fraco),
-                    text_input("Mínimo 8 caracteres", &estado.senha_nova)
-                        .secure(true)
-                        .on_input(Msg::RascunhoSenhaNova)
-                        .padding(8)
-                        .size(13)
-                        .style(tema::campo),
-                ].spacing(4),
-                column![
-                    text("Confirmar nova senha").size(12).font(negrito()).style(fraco),
-                    text_input("Repita a nova senha", &estado.senha_nova_confirma)
-                        .secure(true)
-                        .on_input(Msg::RascunhoSenhaNovaConfirma)
-                        .padding(8)
-                        .size(13)
-                        .style(tema::campo),
-                ].spacing(4),
-                row![
-                    space().width(Length::Fill),
-                    button(text(if estado.trocando_senha { "Alterando..." } else { "Atualizar senha" }).size(13))
-                        .padding([8, 14])
-                        .style(tema::botao_primario)
-                        .on_press_maybe(pode_trocar_senha.then_some(Msg::SubmeteTrocaSenha)),
-                ]
-                .align_y(Alignment::Center),
-            ]
-            .spacing(10);
-
-            let secao_apagar = if !estado.confirma_apagar {
-                column![
-                    text("Zona de Perigo — Excluir Conta").size(14).font(negrito()).style(texto_perigo),
-                    text("Excluir sua conta é uma ação definitiva e irreversível. Seu avatar, banner e lista de amizades serão removidos. As mensagens que você enviou nas conversas serão mantidas.")
-                        .size(12)
-                        .style(fraco),
-                    button(text("Quero excluir minha conta").size(12))
-                        .padding([8, 12])
-                        .style(tema::botao_perigo)
-                        .on_press(Msg::IniciaConfirmacaoApagarConta),
-                ]
-                .spacing(8)
-            } else {
-                column![
-                    text("Tem certeza que deseja excluir sua conta?").size(14).font(negrito()).style(texto_perigo),
-                    text("Para confirmar a exclusão permanente de todos os seus dados e sessões, digite sua senha atual abaixo:")
-                        .size(12)
-                        .style(fraco),
-                    text_input("Digite sua senha atual", &estado.senha_apagar)
-                        .secure(true)
-                        .on_input(Msg::RascunhoSenhaApagarConta)
-                        .padding(8)
-                        .size(13)
-                        .style(tema::campo),
-                    row![
-                        button(text("Cancelar").size(12))
-                            .padding([6, 12])
-                            .style(tema::botao_secundario)
-                            .on_press(Msg::CancelaConfirmacaoApagarConta),
-                        space().width(Length::Fill),
-                        button(text(if estado.apagando { "Excluindo..." } else { "Confirmar exclusão definitiva" }).size(12))
-                            .padding([6, 12])
-                            .style(tema::botao_perigo)
-                            .on_press_maybe((!estado.apagando && !estado.senha_apagar.is_empty()).then_some(Msg::SubmeteApagarConta)),
-                    ]
-                    .align_y(Alignment::Center),
-                ]
-                .spacing(8)
-            };
-
-            col = col
-                .push(secao_senha)
-                .push(space().height(4))
-                .push(divisor())
-                .push(space().height(4))
-                .push(secao_apagar);
-        }
-    }
-
-    if let Some(s) = &estado.sucesso {
-        col = col.push(text(s).size(12).style(move |_| text::Style {
-            color: Some(c.sucesso),
-        }));
-    }
-    if let Some(e) = &estado.erro {
+    ]
+    .spacing(10);
+    if let Some(e) = &ver.erro {
         col = col.push(text(e).size(12).style(texto_perigo));
     }
-
-    container(col)
-        .padding([16, 20])
-        .style(tema::painel_lateral)
-        .into()
-}
-
-/// Visualizador de fotos (avatar/banner) em tela cheia com zoom interativo.
-/// `da_mensagem`: imagem de uma mensagem do chat já carregada, com a chave do
-/// GIF (o GIF anima com o mouse em cima, como no chat).
-pub fn modal_visualizador_foto<'a>(
-    foto: &'a crate::estado::ModalFoto,
-    da_mensagem: Option<(iced::widget::image::Handle, String)>,
-) -> Element<'a, Msg> {
-    let c = tema::cores();
-    let (handle, chave_gif) = match da_mensagem {
-        Some((h, chave)) => (Some(h), Some(chave)),
-        None => (crate::avatar::handle_exibicao(&foto.url), None),
-    };
-    let img_elem: Element<'a, Msg> = match handle {
-        Some(h) => {
-            let dim = (460.0 * foto.zoom).max(100.0);
-            let img = image(h)
-                .width(dim)
-                .height(dim)
-                .content_fit(ContentFit::Contain);
-            match chave_gif {
-                Some(chave) => iced::widget::mouse_area(img)
-                    .on_enter(Msg::HoverGif(Some(chave)))
-                    .on_exit(Msg::HoverGif(None))
-                    .into(),
-                None => img.into(),
-            }
-        }
-        None => container(
+    if ver.carregando {
+        return col.push(text("Carregando…").size(13).style(fraco)).into();
+    }
+    if ver.recados.is_empty() {
+        return col
+            .push(vazio(icones::mensagem(), "Nenhum recado ainda."))
+            .into();
+    }
+    for r in &ver.recados {
+        let mut linha = row![
+            crate::ui::avatar::avatar_com(
+                foto_de(&r.de).as_deref(),
+                &r.de,
+                &r.de_nome,
+                36.0,
+                None,
+                c.elevado,
+                None,
+                false,
+            ),
             column![
-                crate::ui::efeitos::ico(icones::imagem(), 32.0, c.texto_fraco),
-                text("Carregando imagem…").size(13).style(fraco),
+                row![
+                    text(&r.de_nome).size(14).font(negrito()),
+                    text(data_curta(r.ts)).size(11).style(fraco),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                text(&r.texto).size(14),
             ]
-            .spacing(8)
-            .align_x(Alignment::Center),
-        )
-        .padding(40)
-        .into(),
-    };
-
-    let barra_topo = row![
-        text(&foto.titulo).size(14).font(negrito()),
-        space().width(Length::Fill),
-        button(text("-").size(14).font(negrito()))
-            .padding([4, 10])
-            .style(tema::botao_secundario)
-            .on_press(Msg::ZoomFoto(-0.25)),
-        text(format!("{}%", (foto.zoom * 100.0).round() as u32))
-            .size(12)
-            .style(fraco),
-        button(text("+").size(14).font(negrito()))
-            .padding([4, 10])
-            .style(tema::botao_secundario)
-            .on_press(Msg::ZoomFoto(0.25)),
-        button(text("100%").size(12))
-            .padding([4, 8])
-            .style(tema::botao_secundario)
-            .on_press(Msg::ResetaZoomFoto),
-        space().width(12),
-        button(
-            svg(icones::fechar())
-                .width(16)
-                .height(16)
-                .style(tema::icone_cor(c.texto_fraco)),
-        )
-        .padding(6)
-        .style(tema::botao_secundario)
-        .on_press(Msg::FechaFoto),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-
-    let conteudo = container(
-        column![
-            barra_topo,
-            container(scrollable(
-                container(img_elem)
-                    .width(Length::Fill)
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center),
-            ))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .padding(12),
+            .spacing(2)
+            .width(Length::Fill),
         ]
-        .spacing(10)
-        .width(Length::Fill)
-        .height(Length::Fill),
-    )
-    .padding(16)
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(move |_| container::Style {
-        background: Some(iced::Background::Color(Color::from_rgba(
-            0.0, 0.0, 0.0, 0.88,
-        ))),
-        ..Default::default()
-    });
-
-    conteudo.into()
+        .spacing(12);
+        if sou_dono || r.de == meu_uid {
+            linha = linha.push(
+                button(crate::ui::efeitos::ico(
+                    icones::lixeira(),
+                    15.0,
+                    c.texto_fraco,
+                ))
+                .padding(5)
+                .style(tema::item_de_lista)
+                .on_press(Msg::ApagaRecado(r.id.clone())),
+            );
+        }
+        col = col.push(
+            container(linha)
+                .padding(12)
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(iced::Background::Color(c.elevado)),
+                    border: iced::border::rounded(tema::RAIO_GRANDE),
+                    ..Default::default()
+                }),
+        );
+    }
+    col.into()
 }
 
-/// Editor do próprio perfil (print 4): controles à esquerda e, à direita, a
-/// prévia do cartão — foto e banner clicáveis (menu mudar/remover), status
-/// personalizado e as abas Mural/Atividade.
+/// Longest bio the server keeps.
+const MAX_BIO: usize = 140;
+
+fn rotulo_campo<'a>(t: &'static str) -> iced::widget::Text<'a> {
+    text(t).size(14).font(negrito())
+}
+
+/// The fields of the profile editor. The live card is drawn beside it by the
+/// window (`cartao_do_editor`) and the save bar under it (`barra_de_salvar`).
 pub fn editor_perfil<'a>(
     ctx: &crate::ui::configuracoes::ContextoConfiguracoes<'a>,
     ed: &'a EdicaoPerfil,
 ) -> Element<'a, Msg> {
     use crate::ui::efeitos::ico;
-    let c = tema::cores();
-    let cor_banner = ed
-        .cor
-        .as_deref()
-        .and_then(parse_hex_color)
-        .unwrap_or_else(|| tema::cor_de_avatar(ctx.uid));
-    let banner_el: Element<'a, Msg> = match ctx.banner_url.and_then(crate::avatar::handle_exibicao)
-    {
-        Some(h) => iced::widget::image(h)
-            .width(Length::Fill)
-            .height(110)
-            .content_fit(iced::ContentFit::Cover)
-            .into(),
-        None => container(space())
-            .width(Length::Fill)
-            .height(110)
-            .style(move |_| container::Style {
-                background: Some(iced::Background::Color(cor_banner)),
-                ..Default::default()
-            })
-            .into(),
-    };
-    let banner = button(crate::ui::efeitos::com_lapis("ep-banner", banner_el, 0.0))
-        .padding(0)
-        .width(Length::Fill)
-        .style(tema::botao_transparente)
-        .on_press(Msg::AbreMenuMidia(false));
-    let foto = button(
-        container(crate::ui::efeitos::com_lapis(
-            "ep-foto",
-            crate::ui::avatar::avatar(
-                ctx.avatar_url,
-                ctx.uid,
-                ctx.nome_atual,
-                88.0,
-                None,
-                c.lateral,
-            ),
-            44.0,
-        ))
-        .padding(4)
-        .style(move |_| container::Style {
-            background: Some(iced::Background::Color(c.lateral)),
-            border: iced::Border {
-                radius: 48.0.into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        }),
-    )
-    .padding(0)
-    .style(tema::botao_transparente)
-    .on_press(Msg::AbreMenuMidia(true));
-    let bolha = button(match ctx.status_custom.filter(|s| !s.vencido()) {
-        Some(sc) => row![
-            text(sc.emoji.clone())
-                .size(13)
-                .font(crate::tema::FONTE_EMOJI),
-            text(sc.texto.clone()).size(12)
+
+    let atual = ed.cor.as_deref().unwrap_or("");
+    let mut paleta = row![].spacing(8).align_y(Alignment::Center);
+    for &(nome, hex) in CORES_PALETA {
+        let marcada = atual.eq_ignore_ascii_case(hex);
+        let cor = parse_hex_color(hex).unwrap_or_else(|| tema::cor_de_avatar(ctx.uid));
+        let miolo: Element<'a, Msg> = if marcada {
+            ico(icones::check(), 16.0, tema::sobre_contraste(cor))
+        } else {
+            space().into()
+        };
+        paleta = paleta.push(crate::ui::efeitos::com_dica(
+            button(container(miolo).center(32))
+                .padding(0)
+                .style(move |_, st| button::Style {
+                    background: Some(iced::Background::Color(match st {
+                        button::Status::Active => cor,
+                        _ => tema::mistura(cor, Color::WHITE, 0.18),
+                    })),
+                    border: iced::border::rounded(tema::RAIO),
+                    ..Default::default()
+                })
+                .on_press(Msg::EscolheCorPerfil(hex.to_string())),
+            nome,
+            iced::widget::tooltip::Position::Top,
+        ));
+    }
+
+    let midia = |titulo: &'static str, avatar: bool, tem: bool| {
+        let mut botoes = row![
+            button(text("Alterar").size(13))
+                .padding([7, 14])
+                .style(tema::botao_primario)
+                .on_press(Msg::AbreMenuMidia(avatar)),
         ]
-        .spacing(6)
-        .align_y(Alignment::Center),
-        None => row![
-            ico(icones::mais(), 12.0, c.texto_medio),
-            text("Definir status").size(12).style(fraco),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center),
-    })
-    .padding([6, 10])
-    .style(move |_, st| button::Style {
-        background: Some(iced::Background::Color(
-            if matches!(st, button::Status::Hovered) {
-                c.forte
-            } else {
-                c.elevado
-            },
-        )),
-        text_color: c.texto,
-        border: iced::Border {
-            radius: 14.0.into(),
-            ..Default::default()
-        },
-        ..Default::default()
-    })
-    .on_press(Msg::AbreStatusCustom);
-    let topo = iced::widget::stack![
-        column![banner, space().height(48)],
-        container(foto).padding(iced::Padding {
-            top: 62.0,
-            left: 16.0,
-            ..Default::default()
-        }),
-        container(bolha).padding(iced::Padding {
-            top: 124.0,
-            left: 112.0,
-            ..Default::default()
-        }),
-    ];
-    let aba = |rotulo: &'static str, ativa: bool, atividade: bool| {
-        button(text(rotulo).size(13).font(negrito()))
-            .padding([6, 10])
-            .style(move |_, st| button::Style {
-                background: None,
-                text_color: if ativa || matches!(st, button::Status::Hovered) {
-                    c.texto
-                } else {
-                    c.texto_fraco
-                },
-                border: iced::Border {
-                    color: if ativa {
-                        c.destaque
+        .spacing(8);
+        if tem {
+            botoes = botoes.push(
+                button(text("Remover").size(13))
+                    .padding([7, 14])
+                    .style(tema::botao_secundario)
+                    .on_press(if avatar {
+                        Msg::RemoveAvatar
                     } else {
-                        iced::Color::TRANSPARENT
-                    },
-                    width: 0.0,
-                    radius: tema::RAIO.into(),
-                },
-                ..Default::default()
-            })
-            .on_press(Msg::TrocaPreviaPerfil(atividade))
-    };
-    let conteudo_aba: Element<'a, Msg> = if ed.previa_atividade {
-        match ctx.atividade.as_ref() {
-            Some(a) => {
-                text(crate::ui::amigos::formata_atividade(Some(a), false).unwrap_or_default())
-                    .size(14)
-                    .into()
-            }
-            None => text("Nada rolando agora. Abra um jogo ou toque uma música.")
-                .size(13)
-                .style(fraco)
-                .into(),
+                        Msg::RemoveBanner
+                    }),
+            );
         }
-    } else {
-        column![
-            text("SOBRE MIM")
-                .size(tema::TEXTO_ROTULO)
-                .font(negrito())
-                .style(fraco),
-            text(if ed.bio.trim().is_empty() {
-                "Nenhuma biografia definida."
-            } else {
-                &ed.bio
-            })
-            .size(13)
-            .style(fraco),
-        ]
-        .spacing(6)
-        .into()
+        column![rotulo_campo(titulo), botoes]
+            .spacing(8)
+            .width(Length::Fill)
     };
-    let nome_card = crate::ui::nome::nome_de(
-        ctx.uid,
-        &ed.nome,
-        22.0,
-        ed.cor
-            .as_deref()
-            .and_then(parse_hex_color)
-            .unwrap_or(c.texto),
-        negrito(),
-    );
-    let cartao = container(
+
+    column![
+        column![
+            rotulo_campo("Nome de exibição"),
+            text_input(ctx.usuario, &ed.nome)
+                .on_input(Msg::RascunhoNomePerfil)
+                .padding([10, 12])
+                .size(14)
+                .style(tema::campo),
+        ]
+        .spacing(8),
+        column![
+            row![
+                rotulo_campo("Sobre mim"),
+                space().width(Length::Fill),
+                text(MAX_BIO.saturating_sub(ed.bio.chars().count()))
+                    .size(12)
+                    .style(fraco),
+            ]
+            .align_y(Alignment::Center),
+            text_input("Conte algo sobre você", &ed.bio)
+                .on_input(Msg::RascunhoBioPerfil)
+                .padding([10, 12])
+                .size(14)
+                .style(tema::campo),
+        ]
+        .spacing(8),
+        row![
+            midia("Foto", true, ctx.avatar_url.is_some()),
+            midia("Banner", false, ctx.banner_url.is_some()),
+        ]
+        .spacing(16),
+        column![
+            rotulo_campo("Cor do perfil"),
+            paleta,
+            text_input("#RRGGBB", atual)
+                .on_input(Msg::EscolheCorPerfil)
+                .width(120)
+                .padding([8, 12])
+                .size(13)
+                .style(tema::campo),
+        ]
+        .spacing(10),
+    ]
+    .spacing(24)
+    .into()
+}
+
+/// The card as the others will see it, updated while typing. Picture, banner
+/// and status can be clicked to change them.
+pub fn cartao_do_editor<'a>(
+    ctx: &crate::ui::configuracoes::ContextoConfiguracoes<'a>,
+    ed: &'a EdicaoPerfil,
+) -> Element<'a, Msg> {
+    let c = tema::cores();
+    let escolha = crate::cosmeticos::de(ctx.uid);
+    let topo = crate::ui::popup_perfil::topo_editavel(crate::ui::popup_perfil::TopoEditavel {
+        prefixo: "ep",
+        uid: ctx.uid,
+        nome: ctx.nome_atual,
+        avatar: ctx.avatar_url,
+        banner: ctx.banner_url,
+        cor: ed.cor.as_deref().and_then(parse_hex_color),
+        status: None,
+        custom: ctx.status_custom,
+        ao_banner: Msg::AbreMenuMidia(false),
+        ao_foto: Msg::AbreMenuMidia(true),
+        ao_status: Msg::AbreStatusCustom,
+    });
+    let nome = if ed.nome.trim().is_empty() {
+        ctx.usuario
+    } else {
+        ed.nome.trim()
+    };
+    let mut info = column![
+        column![
+            crate::ui::nome::nome(nome, escolha.nome.as_ref(), 20.0, c.texto, negrito()),
+            text(ctx.usuario).size(13),
+        ]
+        .spacing(3)
+    ]
+    .spacing(12);
+    if !ed.bio.trim().is_empty() {
+        info = info.push(text(ed.bio.trim()).size(14));
+    }
+    if let Some(a) = ctx
+        .atividade
+        .as_ref()
+        .and_then(crate::ui::painel::bloco_atividade)
+    {
+        info = info.push(a);
+    }
+    info = info.extend(crate::ui::previa::colecao(&ed.jogos.listas));
+    crate::ui::previa::cartao(
         column![
             topo,
-            container(
-                column![
-                    nome_card,
-                    text(format!("@{}", ctx.usuario)).size(13).style(fraco),
-                    row![
-                        aba("Mural", !ed.previa_atividade, false),
-                        aba("Atividade", ed.previa_atividade, true)
-                    ]
-                    .spacing(4),
-                    conteudo_aba,
-                ]
-                .spacing(8)
-            )
-            .padding([0, 16]),
-            space().height(16),
-        ]
-        .width(360),
-    )
-    .clip(true)
-    .style(move |_| container::Style {
-        background: Some(iced::Background::Color(c.elevado)),
-        border: iced::Border {
-            color: c.borda,
-            width: 1.0,
-            radius: tema::RAIO_GRANDE.into(),
-        },
-        ..Default::default()
-    });
-
-    let mut paleta = row![].spacing(6).align_y(Alignment::Center);
-    for &(_nome, hex) in CORES_PALETA {
-        let selecionada = ed.cor.as_deref().unwrap_or("") == hex;
-        let cor_obj = parse_hex_color(hex).unwrap_or(c.texto);
-        paleta = paleta.push(
-            button(
-                container(space().width(18).height(18)).style(move |_| container::Style {
-                    background: Some(iced::Background::Color(cor_obj)),
-                    border: iced::Border {
-                        color: if selecionada {
-                            c.destaque
-                        } else {
-                            iced::Color::TRANSPARENT
-                        },
-                        width: if selecionada { 2.0 } else { 0.0 },
-                        radius: 9.0.into(),
-                    },
-                    ..Default::default()
-                }),
-            )
-            .padding(2)
-            .style(tema::botao_transparente)
-            .on_press(Msg::EscolheCorPerfil(hex.to_string())),
-        );
-    }
-
-    let cor_hex_digitada = ed.cor.clone().unwrap_or_default();
-    let preview_cor_hex = parse_hex_color(&cor_hex_digitada).unwrap_or(Color::TRANSPARENT);
-    let swatch = container(space().width(18).height(18)).style(move |_| container::Style {
-        background: Some(iced::Background::Color(preview_cor_hex)),
-        border: iced::Border {
-            color: c.borda,
-            width: 1.0,
-            radius: 9.0.into(),
-        },
-        ..Default::default()
-    });
-    let linha_hex = row![
-        text("Hex:").size(12).style(fraco),
-        text_input("#RRGGBB", &cor_hex_digitada)
-            .on_input(Msg::EscolheCorPerfil)
-            .width(90)
-            .padding([4, 8])
-            .size(12)
-            .style(tema::campo),
-        swatch,
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center);
-
-    let mut controles = column![
-        text("Conectado como @".to_string() + ctx.usuario)
-            .size(12)
-            .style(fraco),
-        text("NOME DE EXIBIÇÃO")
-            .size(tema::TEXTO_ROTULO)
-            .font(negrito())
-            .style(fraco),
-        text_input("Seu nome visível na chamada", &ed.nome)
-            .on_input(Msg::RascunhoNomePerfil)
-            .padding([6, 10])
-            .size(13)
-            .style(tema::campo),
-        text("BIOGRAFIA / SOBRE MIM")
-            .size(tema::TEXTO_ROTULO)
-            .font(negrito())
-            .style(fraco),
-        text_input("Uma frase curta sobre você…", &ed.bio)
-            .on_input(Msg::RascunhoBioPerfil)
-            .padding([6, 10])
-            .size(13)
-            .style(tema::campo),
-        text("COR DO PERFIL E NOME")
-            .size(tema::TEXTO_ROTULO)
-            .font(negrito())
-            .style(fraco),
-        paleta,
-        linha_hex,
-        text("FOTO DE PERFIL E BANNER")
-            .size(tema::TEXTO_ROTULO)
-            .font(negrito())
-            .style(fraco),
-        {
-            let mut r = row![
-                button(text("Trocar avatar").size(12))
-                    .padding([5, 10])
-                    .style(tema::botao_secundario)
-                    .on_press(Msg::AbreMenuMidia(true)),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center);
-            if ctx.avatar_url.is_some() {
-                r = r.push(
-                    button(text("Remover").size(12))
-                        .padding([5, 8])
-                        .style(tema::botao_perigo)
-                        .on_press(Msg::RemoveAvatar),
-                );
-            }
-            r
-        },
-        {
-            let mut r = row![
-                button(text("Trocar banner").size(12))
-                    .padding([5, 10])
-                    .style(tema::botao_secundario)
-                    .on_press(Msg::AbreMenuMidia(false)),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center);
-            if ctx.banner_url.is_some() {
-                r = r.push(
-                    button(text("Remover").size(12))
-                        .padding([5, 8])
-                        .style(tema::botao_perigo)
-                        .on_press(Msg::RemoveBanner),
-                );
-            }
-            r
-        },
-        space().height(4),
-        button(
-            text(if ed.salvando {
-                "Salvando…"
-            } else {
-                "Salvar alterações"
+            container(info).padding(iced::Padding {
+                top: 4.0,
+                right: 16.0,
+                bottom: 18.0,
+                left: 16.0,
             })
-            .size(13)
-        )
-        .padding([8, 16])
-        .style(tema::botao_primario)
-        .on_press_maybe(
-            (!ed.salvando && !ed.nome.trim().is_empty()).then_some(Msg::SalvaMeuPerfil)
-        ),
-    ]
-    .spacing(10)
-    .width(300);
-    if let Some(s) = &ed.sucesso {
-        controles = controles.push(text(s.clone()).size(12).style(crate::destaque));
-    }
-    if let Some(e) = &ed.erro {
-        controles = controles.push(text(e.clone()).size(12).style(crate::texto_perigo));
-    }
-    row![controles, cartao].spacing(32).into()
+        ]
+        .into(),
+        &escolha,
+    )
+}
+
+/// Bar that slides up when there is something to save, like Discord's.
+pub fn barra_de_salvar<'a>(ed: &'a EdicaoPerfil) -> Element<'a, Msg> {
+    let c = tema::cores();
+    let p = crate::anim::progresso("barra-salvar").unwrap_or(1.0);
+    let falta = (1.0 - p).powi(3) * 80.0;
+    let aviso: Element<'a, Msg> = match &ed.erro {
+        Some(e) => text(e.as_str()).size(14).style(texto_perigo).into(),
+        None => text("Você tem alterações que não foram salvas.")
+            .size(14)
+            .into(),
+    };
+    let barra = container(
+        row![
+            container(aviso).width(Length::Fill),
+            button(text("Descartar").size(14))
+                .padding([7, 12])
+                .style(tema::botao_link)
+                .on_press_maybe((!ed.salvando).then_some(Msg::DescartaPerfil)),
+            button(
+                text(if ed.salvando {
+                    "Salvando…"
+                } else {
+                    "Salvar alterações"
+                })
+                .size(14)
+            )
+            .padding([7, 14])
+            .style(tema::botao_sucesso)
+            .on_press_maybe(
+                (!ed.salvando && !ed.nome.trim().is_empty()).then_some(Msg::SalvaMeuPerfil)
+            ),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .padding([9, 14])
+    .style(move |_| container::Style {
+        background: Some(iced::Background::Color(c.forte)),
+        text_color: Some(c.texto),
+        border: iced::border::rounded(tema::RAIO),
+        shadow: tema::sombra(),
+        ..Default::default()
+    });
+    crate::ui::fluido::desloca(barra, iced::Vector::new(0.0, falta))
 }
 
 /// Buscador de GIF para a foto ou o banner do perfil (o "Escolher GIF").
@@ -1385,12 +1006,13 @@ pub fn modal_gif_perfil<'a>(est: &'a crate::estado::BuscaGifPerfil) -> Element<'
                 .on_press(Msg::GifPerfilFecha),
             ]
             .align_y(Alignment::Center),
-            text_input("Buscar GIF", &est.busca)
-                .on_input(Msg::GifPerfilBusca)
-                .on_submit(Msg::GifPerfilSubmete)
-                .padding([8, 10])
-                .size(14)
-                .style(tema::campo),
+            crate::ui::efeitos::campo_de_busca(
+                "busca-gif-perfil",
+                "Buscar GIF",
+                &est.busca,
+                Msg::GifPerfilBusca,
+                Some(Msg::GifPerfilSubmete)
+            ),
             estado,
             container(scrollable(grade).style(tema::rolagem)).height(340),
         ]
@@ -1402,9 +1024,8 @@ pub fn modal_gif_perfil<'a>(est: &'a crate::estado::BuscaGifPerfil) -> Element<'
         background: Some(iced::Background::Color(c.lateral)),
         text_color: Some(c.texto),
         border: iced::Border {
-            color: c.borda,
-            width: 1.0,
             radius: tema::RAIO_GRANDE.into(),
+            ..Default::default()
         },
         ..Default::default()
     });
@@ -1423,5 +1044,6 @@ mod tests {
         );
         assert_eq!(parse_hex_color("00ff00"), Some(Color::from_rgb8(0, 255, 0)));
         assert_eq!(parse_hex_color("invalido"), None);
+        assert_eq!(parse_hex_color("aéaé"), None); // 6 bytes
     }
 }

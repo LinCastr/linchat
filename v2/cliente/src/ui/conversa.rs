@@ -1,11 +1,13 @@
 //! Peças da tela de conversa (C3): cabeçalho, separador de dia, mensagem de
 //! sistema e o texto de data das mensagens.
 
+use crate::ui::fluido::button;
 use chrono::{Datelike, Local, NaiveDate, TimeZone};
-use iced::widget::{button, container, row, space, svg, text};
+use iced::widget::{container, row, space, svg, text};
 use iced::{Alignment, Background, Border, Element, Length};
 
 use crate::avisos::{Conversa, Membro};
+use crate::estado::PainelFlutuante;
 use crate::ui::texto_sel::texto_sel;
 use crate::{Msg, botao_icone, fraco, icones, negrito, tema, ui};
 
@@ -52,6 +54,12 @@ pub fn quando(ts_ms: i64) -> String {
     quando_em(ts_ms, Local::now().date_naive())
 }
 
+/// Only the hour: "22:54".
+pub fn hora(ts_ms: i64) -> String {
+    let d = Local.timestamp_millis_opt(ts_ms).single();
+    d.map(|d| d.format("%H:%M").to_string()).unwrap_or_default()
+}
+
 fn quando_em(ts_ms: i64, hoje: NaiveDate) -> String {
     let Some(d) = Local.timestamp_millis_opt(ts_ms).single() else {
         return String::new();
@@ -81,7 +89,7 @@ pub fn separador_de_dia<'a>(ts_ms: i64) -> Element<'a, Msg> {
             .spacing(12)
             .align_y(Alignment::Center),
     )
-    .padding([12, 4])
+    .padding(iced::Padding::from([0, 16]).top(16))
     .into()
 }
 
@@ -92,21 +100,21 @@ fn texto_com_nome<'a>(conteudo: &str, quem: Option<&str>, cor: iced::Color) -> E
         .filter(|q| !q.is_empty())
         .and_then(|q| conteudo.find(q).map(|p| (q, p)))
     else {
-        return texto_sel(conteudo, 14.0, cor).into();
+        return texto_sel(conteudo, 16.0, cor).into();
     };
     let (antes, depois) = (&conteudo[..pos], &conteudo[pos + nome.len()..]);
     let id = format!("sis-nome-{nome}");
     let t = crate::anim::t(&id);
-    // Como no Discord: a frase apagada, o nome em branco.
-    let cor_nome = tema::mistura(tema::texto_forte(), iced::Color::WHITE, t);
+    // Como no Discord: a frase apagada, o nome em destaque.
+    let cor_nome = tema::mistura(tema::texto_forte(), tema::cores().destaque, t);
     row![
-        texto_sel(antes, 14.0, cor),
+        texto_sel(antes, 16.0, cor),
         crate::ui::efeitos::com_hover(
             &id,
             iced::widget::mouse_area(
                 text(nome.to_string())
-                    .size(14)
-                    .font(negrito())
+                    .size(16)
+                    .font(tema::media())
                     .color(cor_nome)
             )
             .interaction(iced::mouse::Interaction::Pointer)
@@ -116,8 +124,9 @@ fn texto_com_nome<'a>(conteudo: &str, quem: Option<&str>, cor: iced::Color) -> E
                 app: false,
             }),
         ),
-        texto_sel(depois, 14.0, cor),
+        texto_sel(depois, 16.0, cor),
     ]
+    .wrap()
     .into()
 }
 
@@ -130,6 +139,9 @@ pub fn linha_de_sistema<'a>(
     extra: &'a crate::sala::MensagemExtra,
     meu_uid: Option<&str>,
 ) -> Element<'a, Msg> {
+    if tipo == "fixou" {
+        return linha_de_fixada(ts_ms, extra);
+    }
     let c = tema::cores();
     let perdi = tipo == "chamada"
         && meu_uid.is_some_and(|u| extra.perdeu.iter().any(|p| p == u))
@@ -182,17 +194,74 @@ pub fn linha_de_sistema<'a>(
     };
     container(
         row![
-            svg(icone)
-                .width(16)
-                .height(16)
-                .style(tema::icone_cor(cor_icone)),
-            texto_com_nome(&conteudo, extra.quem.as_deref(), cor_texto),
-            texto_sel(quando(ts_ms), 11.5, tema::texto_apagado()),
+            // Same columns as the messages: icon under the pictures.
+            container(
+                svg(icone)
+                    .width(18)
+                    .height(18)
+                    .style(tema::icone_cor(cor_icone))
+            )
+            .center_x(40),
+            space().width(16),
+            // Narrow window: what does not fit goes to the next line.
+            row![
+                texto_com_nome(&conteudo, extra.quem.as_deref(), cor_texto),
+                texto_sel(quando(ts_ms), 12.0, tema::texto_apagado()),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .wrap(),
         ]
-        .spacing(10)
         .align_y(Alignment::Center),
     )
-    .padding([6, 8])
+    .padding(iced::Padding::from([8, 16]).bottom(4))
+    .into()
+}
+
+/// "X fixou uma mensagem": the message and the list of them are links.
+fn linha_de_fixada<'a>(ts_ms: i64, extra: &'a crate::sala::MensagemExtra) -> Element<'a, Msg> {
+    use iced::widget::span;
+    let c = tema::cores();
+    let link = |t: &'a str, msg| {
+        span::<Msg, iced::Font>(t)
+            .font(tema::media())
+            .color(tema::texto_forte())
+            .link(msg)
+    };
+    let quem = extra.quem.as_deref().unwrap_or("Alguém");
+    let previa = Msg::AbrePrevia {
+        uid: None,
+        nome: quem.to_string(),
+        app: false,
+    };
+    let alvo = extra.alvo.clone().unwrap_or_default();
+    let frase = iced::widget::rich_text![
+        link(quem, previa),
+        span(" fixou "),
+        link(
+            "uma mensagem",
+            Msg::Historico(ui::historico::HistoricoMsg::VaiAte(alvo))
+        ),
+        span(" nesta conversa. Ver todas as "),
+        link(
+            "mensagens fixadas",
+            Msg::AlternaPainel(PainelFlutuante::Fixadas)
+        ),
+        span(". "),
+        span(quando(ts_ms)).size(12).color(tema::texto_apagado()),
+    ]
+    .size(16)
+    .color(c.texto_fraco)
+    .on_link_click(|m| m);
+    container(
+        row![
+            container(ui::efeitos::ico(icones::pin(), 18.0, c.texto_fraco)).center_x(40),
+            container(frase).width(Length::Fill),
+        ]
+        .spacing(16)
+        .align_y(Alignment::Center),
+    )
+    .padding(iced::Padding::from([8, 16]).bottom(4))
     .into()
 }
 
@@ -200,6 +269,8 @@ pub fn linha_de_sistema<'a>(
 pub struct InfoConversa<'a> {
     pub conversa: &'a Conversa,
     pub meu_usuario: Option<&'a str>,
+    /// Full profile of the other person, once it arrived (direct conversations).
+    pub perfil: Option<&'a crate::api::PerfilCompleto>,
 }
 
 impl InfoConversa<'_> {
@@ -210,6 +281,25 @@ impl InfoConversa<'_> {
             .filter(|m| m.usuario.as_deref() != self.meu_usuario)
             .collect()
     }
+}
+
+/// What an empty conversation shows: who it is with and that it starts here.
+pub fn comeco<'a>(info: Option<&InfoConversa<'a>>, titulo: &str) -> Element<'a, Msg> {
+    let grupo = info.is_some_and(|i| i.conversa.tipo == "grupo");
+    iced::widget::column![
+        icone_da_conversa(info, titulo, 80.0, tema::cores().fundo),
+        text(titulo.to_string()).size(28).font(negrito()),
+        text(if grupo {
+            format!("Este é o começo do grupo {titulo}.")
+        } else {
+            format!("Este é o começo da sua conversa com {titulo}.")
+        })
+        .size(15)
+        .style(fraco),
+    ]
+    .spacing(10)
+    .padding(16)
+    .into()
 }
 
 /// O ícone da conversa em `tamanho` px (foto da pessoa, ou ícone do grupo).
@@ -320,25 +410,23 @@ pub fn menu_mais<'a>(pode_anexar: bool, em_chamada: bool, eh_grupo: bool) -> Ele
     container(itens)
         .padding(6)
         .width(240)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(c.elevado)),
-            border: Border {
-                color: c.borda,
-                width: 1.0,
-                radius: tema::RAIO_GRANDE.into(),
-            },
-            ..Default::default()
-        })
+        .style(tema::flutuante)
         .into()
 }
 
-/// Grade de emojis que entram no texto.
+/// The bar on top of a conversation and the search field on its right.
+pub const ALTURA_DA_BARRA: f32 = 48.0;
+pub fn largura_da_busca(estreita: bool) -> f32 {
+    if estreita { 160.0 } else { 244.0 }
+}
+
 pub struct EstadoCabecalho<'a> {
     pub painel_aberto: bool,
+    /// The panel does not fit beside the chat (see `painel::cabe`).
+    pub estreita: bool,
     /// Texto do campo de busca do cabeçalho.
     pub busca: &'a str,
-    pub fixadas_ativas: bool,
-    pub tem_fixada: bool,
+    pub fixadas_abertas: bool,
     pub na_chamada: bool,
 }
 
@@ -349,13 +437,12 @@ pub fn cabecalho<'a>(
 ) -> Element<'a, Msg> {
     let c = tema::cores();
     let eh_grupo = info.is_some_and(|i| i.conversa.tipo == "grupo");
-    let icone = icone_da_conversa(info, titulo, 28.0, c.fundo);
+    let icone = icone_da_conversa(info, titulo, 24.0, c.fundo);
     let identidade = row![
         icone,
-        text(titulo)
+        crate::ui::uma_linha::uma_linha(titulo)
             .size(16)
-            .font(negrito())
-            .wrapping(iced::widget::text::Wrapping::None)
+            .font(tema::media())
     ]
     .spacing(10)
     .align_y(Alignment::Center);
@@ -422,16 +509,19 @@ pub fn cabecalho<'a>(
                 false,
                 (!est.na_chamada).then_some(Msg::LigarConversa),
             ),
-            "Iniciar chamada de voz",
+            if est.na_chamada {
+                "Em chamada"
+            } else {
+                "Iniciar chamada de voz"
+            },
             iced::widget::tooltip::Position::Bottom
         ),
         crate::ui::efeitos::com_dica(
             botao_icone(
                 icones::pin(),
-                // Sem mensagem fixada o botão fica desligado; aceso enganava.
-                est.fixadas_ativas && est.tem_fixada,
+                est.fixadas_abertas,
                 false,
-                est.tem_fixada.then_some(Msg::AlternaFixadas),
+                Some(Msg::AlternaPainel(PainelFlutuante::Fixadas)),
             ),
             "Mensagens fixadas",
             iced::widget::tooltip::Position::Bottom
@@ -446,31 +536,26 @@ pub fn cabecalho<'a>(
                 icones::amigos(),
                 est.painel_aberto,
                 false,
-                Some(Msg::AlternaPainelDireito),
+                Some(Msg::AlternaPainelDireito(est.estreita)),
             ),
             "Mostrar lista de membros",
             iced::widget::tooltip::Position::Bottom
         ),
-        container(
-            row![
-                iced::widget::text_input(&format!("Buscar {titulo}"), est.busca)
-                    .id("busca-chat")
-                    .on_input(Msg::BuscaChatInput)
-                    .padding([5, 8])
-                    .size(13)
-                    .style(tema::campo),
-                container(ui::efeitos::ico(icones::busca(), 14.0, c.texto_fraco)).padding(
-                    iced::Padding {
-                        left: 6.0,
-                        ..Default::default()
-                    }
-                ),
-            ]
-            .align_y(Alignment::Center)
+        // The field keeps the press for itself, not the release.
+        iced::widget::mouse_area(
+            container(ui::efeitos::busca_da_barra(
+                ui::historico::ID_BUSCA,
+                &format!("Buscar {titulo}"),
+                est.busca,
+                Msg::BuscaChatInput,
+                Some(Msg::Historico(ui::historico::HistoricoMsg::Busca)),
+            ))
+            .width(largura_da_busca(est.estreita))
         )
-        .width(220),
+        .on_release(Msg::Historico(ui::historico::HistoricoMsg::AbreBusca)),
     ]
     .spacing(4)
+    .height(ALTURA_DA_BARRA)
     .align_y(Alignment::Center)
     .into()
 }

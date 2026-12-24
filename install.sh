@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Linchat (formerly Lincast Chat) one-line installer (Linux x86_64).
+# Linchat one-line installer (Linux x86_64).
 #   curl -fsSL https://raw.githubusercontent.com/LinCastr/linchat/main/install.sh | bash
 # Extra arguments go to the packaged installer, e.g.:  ... | bash -s -- --prefix /opt/linchat
 # Downloads the newest release tarball, verifies its SHA-256 and installs it.
 set -euo pipefail
 
-REPO="LinCastr/lincast-chat-releases"
+REPO="LinCastr/linchat-releases"
 
 die() { echo "error: $*" >&2; exit 1; }
 
@@ -21,7 +21,7 @@ echo "Looking for the latest release..."
 # linux-x86_64 tarball instead of trusting GitHub's "latest" flag.
 urls="$(curl -fsSL -H 'Accept: application/vnd.github+json' \
   "https://api.github.com/repos/$REPO/releases?per_page=20" \
-  | grep -o '"browser_download_url": *"[^"]*lincast-chat-[^"]*linux-x86_64\.tar\.gz"' \
+  | grep -o '"browser_download_url": *"[^"]*linchat-[^"]*linux-x86_64\.tar\.gz"' \
   | sed 's/.*"\(https[^"]*\)"/\1/')" || die "could not reach GitHub"
 tarball_url="$(printf '%s\n' "$urls" | head -n1)"
 [[ -n "$tarball_url" ]] || die "no release with a Linux x86_64 package found"
@@ -35,13 +35,13 @@ actual="$(sha256sum "$tmp/$name" | awk '{print $1}')"
 [[ -n "$expected" && "$expected" == "$actual" ]] || die "checksum mismatch, aborting"
 
 tar -xzf "$tmp/$name" -C "$tmp"
-dir="$(find "$tmp" -maxdepth 1 -type d -name 'lincast-chat-*' | head -n1)"
+dir="$(find "$tmp" -maxdepth 1 -type d -name 'linchat-*' | head -n1)"
 [[ -x "$dir/install.sh" ]] || die "package has no installer"
 "$dir/install.sh" "$@"
 
 cat <<'MSG'
 
-Done. Start "Lincast Chat" from your app launcher, or run: lincast-chat
+Done. Start "Linchat" from your app launcher, or run: linchat
 Needs PipeWire and an xdg-desktop-portal with ScreenCast support (e.g. xdg-desktop-portal-hyprland/-kde/-gnome).
 The app updates itself when a new release is published.
 MSG

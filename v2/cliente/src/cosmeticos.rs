@@ -332,14 +332,17 @@ fn agora_ms() -> u64 {
 /// antes de desenhar: sem isso, uma animação que acabou de aparecer (perfil
 /// aberto, mouse em cima) ficaria parada no primeiro quadro até o próximo
 /// evento. Se o desenho seguinte usar alguma animação, ele mantém ligado.
+/// Dura só um quadro ou dois: qualquer mensagem passa por aqui.
 pub fn cutuca() {
-    ULTIMO_USO.store(agora_ms(), Ordering::Relaxed);
+    ULTIMO_USO.fetch_max((agora_ms() + 40).saturating_sub(VALE_MS), Ordering::Relaxed);
 }
+
+const VALE_MS: u64 = 400;
 
 /// Alguma animação foi desenhada há pouco? Liga o relógio de redesenho.
 pub fn animando() -> bool {
     let u = ULTIMO_USO.load(Ordering::Relaxed);
-    u != 0 && agora_ms().saturating_sub(u) < 400
+    u != 0 && agora_ms().saturating_sub(u) < VALE_MS
 }
 
 /// Imagem parada (miniatura ou primeiro quadro). Pede se ainda não tem.
@@ -592,7 +595,7 @@ pub fn decodifica(url: &str, bytes: &[u8], animar: bool) -> Result<Decodificado,
 // --- Disco ------------------------------------------------------------------
 
 fn dir_do_cache() -> Option<PathBuf> {
-    let dirs = directories::ProjectDirs::from("", "", "lincast-chat")?;
+    let dirs = directories::ProjectDirs::from("", "", "linchat")?;
     Some(dirs.cache_dir().join("cosmeticos"))
 }
 

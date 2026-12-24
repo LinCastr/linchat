@@ -24,6 +24,7 @@
 #include "livekit/helper.h"
 #include "livekit/encoded_video_frame_buffer.h"
 #include "livekit/media_stream_track.h"
+#include "livekit/shared_video_encoder.h"
 #include "livekit/video_frame.h"
 #include "livekit/webrtc.h"
 #include "media/base/adapted_video_track_source.h"
@@ -127,6 +128,8 @@ class VideoTrackSource {
     std::shared_ptr<livekit::EncodedRateControlState> rate_control_state_ =
         std::make_shared<livekit::EncodedRateControlState>();
     bool is_screencast_;
+    // In every frame: how the encoders of each connection know it is the same.
+    const uint16_t id_ = NextVideoSourceId();
   };
 
  public:

@@ -18,10 +18,10 @@ pub struct Servidor {
 
 impl Servidor {
     pub fn padrao() -> Self {
-        let base = if let Ok(val) = std::env::var("LINCAST_SERVIDOR") {
+        let base = if let Ok(val) = std::env::var("LINCHAT_SERVIDOR") {
             val
-        } else if let Ok(val) = std::env::var("CONCORD_SERVIDOR") {
-            log::warn!("[config] CONCORD_SERVIDOR é obsoleta; use LINCAST_SERVIDOR");
+        } else if let Ok(val) = std::env::var("LINCAST_SERVIDOR") {
+            log::warn!("[config] LINCAST_SERVIDOR é obsoleta; use LINCHAT_SERVIDOR");
             val
         } else {
             "https://meuteamspeak6.duckdns.org:8443".into()
@@ -84,6 +84,8 @@ pub struct PerfilConta {
 #[allow(dead_code)]
 pub struct Eu {
     pub name: String,
+    #[serde(default)]
+    pub uid: Option<String>,
     #[serde(default)]
     pub usuario: Option<String>,
     #[serde(default, rename = "gifAtivo")]
@@ -304,7 +306,7 @@ pub struct RespostaAmigos {
     pub enviados: Vec<CartaoPerfil>,
 }
 
-fn agente() -> ureq::Agent {
+pub(crate) fn agente() -> ureq::Agent {
     ureq::Agent::config_builder()
         // 401/409 são respostas normais aqui ("senha errada", "já existe"):
         // a gente quer ler o corpo delas, não receber um erro genérico.
@@ -336,45 +338,45 @@ pub fn codifica_url(s: &str) -> String {
         .collect()
 }
 
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct ArquivoEnviado {
-    pub id: String,
-    pub nome: String,
-    pub tam: u64,
-}
-
-/// Envia um arquivo (até 200 MB) em streaming: o corpo sai direto do disco.
+/// Uploads a file (up to 200 MB) as it is read, and posts it as a message.
 pub fn envia_arquivo(
     srv: &Servidor,
     token: &str,
     conversa: &str,
-    caminho: &std::path::Path,
-) -> Result<ArquivoEnviado> {
-    let nome = caminho
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "arquivo".into());
-    let arq = std::fs::File::open(caminho).context("não consegui abrir o arquivo")?;
+    nome: &str,
+    tam: u64,
+    corpo: impl std::io::Read + 'static,
+    texto: &str,
+) -> Result<()> {
     let url = srv.url(&format!(
         "/api/arquivo?conversa={}&nome={}",
         codifica_url(conversa),
-        codifica_url(&nome)
+        codifica_url(nome)
     ));
     let mut r = com_sessao(agente_longo().post(&url), token)
         .header("Content-Type", "application/octet-stream")
-        .send(arq)
-        .context("não consegui enviar o arquivo")?;
+        .header("Content-Length", tam.to_string())
+        .send(ureq::SendBody::from_owned_reader(corpo))
+        .context("a conexão caiu")?;
     let status = r.status().as_u16();
     let v: Value = r.body_mut().read_json().unwrap_or(Value::Null);
     if status != 200 {
         bail!("{}", erro_do_corpo(&v, status));
     }
-    Ok(ArquivoEnviado {
-        id: v["arquivoId"].as_str().unwrap_or("").to_string(),
-        nome: v["nome"].as_str().unwrap_or(&nome).to_string(),
-        tam: v["tam"].as_u64().unwrap_or(0),
-    })
+    let id = v["arquivoId"].as_str().unwrap_or_default();
+    let url = srv.url(&format!(
+        "/api/arquivo/{}/{id}/enviar",
+        codifica_url(conversa)
+    ));
+    let mut r = com_sessao(agente().post(&url), token)
+        .send_json(serde_json::json!({ "texto": texto }))
+        .context("a conexão caiu")?;
+    let status = r.status().as_u16();
+    if status != 200 {
+        let v: Value = r.body_mut().read_json().unwrap_or(Value::Null);
+        bail!("{}", erro_do_corpo(&v, status));
+    }
+    Ok(())
 }
 
 /// Baixa um arquivo do chat para `destino`, em streaming.
@@ -603,6 +605,21 @@ pub fn conversas(srv: &Servidor, token: &str) -> Result<Vec<Value>> {
     Ok(v["conversas"].as_array().cloned().unwrap_or_default())
 }
 
+/// What the server found at a link. `None`: nothing worth showing.
+pub fn previa_de_link(
+    srv: &Servidor,
+    token: &str,
+    url: &str,
+) -> Result<Option<crate::ui::previa_link::Previa>> {
+    let pedido = agente().get(srv.url("/api/previa")).query("url", url);
+    let mut r = com_sessao(pedido, token).call()?;
+    if r.status().as_u16() != 200 {
+        anyhow::bail!("servidor respondeu {}", r.status().as_u16());
+    }
+    let mut v: Value = r.body_mut().read_json()?;
+    Ok(serde_json::from_value(v["previa"].take())?)
+}
+
 /// `None` quando a sessão não vale mais (expirou, ou o servidor esqueceu).
 pub fn eu(srv: &Servidor, token: &str) -> Result<Option<Eu>> {
     let mut r = com_sessao(agente().get(&srv.url("/api/me")), token).call()?;
@@ -621,8 +638,18 @@ pub fn sai(srv: &Servidor, token: &str) {
 pub struct ItemGif {
     pub url: String,
     pub previa: String,
+    /// Size of the preview (0 when the server does not say).
     #[serde(default)]
-    pub descricao: String,
+    pub w: u32,
+    #[serde(default)]
+    pub h: u32,
+}
+
+/// A ready search of the picker, drawn over one of its GIFs.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct BlocoGif {
+    pub nome: String,
+    pub previa: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -661,10 +688,20 @@ pub fn busca_gifs(srv: &Servidor, token: &str, termo: &str) -> Result<Vec<ItemGi
     Ok(resp.resultados)
 }
 
+pub fn blocos_de_gif(srv: &Servidor, token: &str) -> Result<Vec<BlocoGif>> {
+    let mut r = com_sessao(agente().get(&srv.url("/api/gif/blocos")), token).call()?;
+    let status = r.status().as_u16();
+    let corpo: Value = r.body_mut().read_json().unwrap_or(Value::Null);
+    if status != 200 {
+        bail!(erro_do_corpo(&corpo, status));
+    }
+    Ok(serde_json::from_value(corpo["blocos"].clone())?)
+}
+
 // --- sessão guardada em disco ---------------------------------------------
 
 fn arquivo_da_sessao() -> Option<PathBuf> {
-    let novo_dir = directories::ProjectDirs::from("", "", "lincast-chat")?;
+    let novo_dir = directories::ProjectDirs::from("", "", "linchat")?;
     let novo_arq = novo_dir.config_dir().join("sessao");
 
     if !novo_arq.exists()
@@ -685,7 +722,7 @@ fn arquivo_da_sessao() -> Option<PathBuf> {
                         std::fs::set_permissions(&novo_arq, std::fs::Permissions::from_mode(0o600));
                 }
                 log::info!(
-                    "[sessao] sessão migrada com sucesso de ~/.config/concord para ~/.config/lincast-chat"
+                    "[sessao] sessão migrada com sucesso de ~/.config/concord para ~/.config/linchat"
                 );
             }
         }
@@ -876,7 +913,7 @@ pub fn apaga_conta(srv: &Servidor, token: &str, senha: &str) -> Result<()> {
 pub fn envia_relatorio(srv: &Servidor, token: &str, versao: &str, texto: &str) -> Result<()> {
     let mut r = com_sessao(agente().post(&srv.url("/api/relatorio")), token)
         .header("Content-Type", "text/plain; charset=utf-8")
-        .header("X-Lincast-Versao", versao)
+        .header("X-Linchat-Versao", versao)
         .send(texto.as_bytes())
         .context("não consegui falar com o servidor")?;
     let status = r.status().as_u16();
@@ -1040,7 +1077,7 @@ mod tests {
     fn grupo_do_wordle_aceita_dia_como_texto_ou_numero() {
         // Resposta real do servidor depois das rodadas: `dia` vem como texto.
         let v = json!({"dia":"20743_r2","numero":290,"streak":0,
-            "hoje":[{"uid":"local:1","name":"val47","avatar":null,"n":1,"fim":null,"cores":["yyxxx"]}],
+            "hoje":[{"uid":"local:1","name":"ana","avatar":null,"n":1,"fim":null,"cores":["yyxxx"]}],
             "ontem":[]});
         let g: GrupoWordle = serde_json::from_value(v).unwrap();
         assert_eq!(g.dia, "20743_r2");
@@ -1123,6 +1160,73 @@ mod testes_url {
 /// Copia uma mensagem de `origem` para a conversa `destino` (o servidor lê o
 /// original do histórico: o cliente só diz qual). `extra` vira uma mensagem
 /// comum logo depois.
+pub enum PedidoMensagens<'a> {
+    /// The page before the message `antes`; with `desde`, everything between.
+    Antes {
+        antes: &'a str,
+        desde: Option<&'a str>,
+    },
+    /// The newest (or the oldest) ones that contain the text, in the whole
+    /// conversation.
+    Busca {
+        termo: &'a str,
+        antigas_primeiro: bool,
+    },
+    Fixadas,
+}
+
+/// Messages that are not on the screen, and whether there are more before them.
+pub fn mensagens(
+    srv: &Servidor,
+    token: &str,
+    conversa: &str,
+    pedido: PedidoMensagens,
+) -> Result<(Vec<crate::sala::Mensagem>, bool)> {
+    let consulta = match pedido {
+        PedidoMensagens::Antes { antes, desde } => {
+            let mut q = format!("mensagens?antes={}", codifica_segmento(antes));
+            if let Some(d) = desde {
+                q.push_str(&format!("&desde={}", codifica_segmento(d)));
+            }
+            q
+        }
+        PedidoMensagens::Busca {
+            termo,
+            antigas_primeiro,
+        } => format!(
+            "mensagens?busca={}{}",
+            codifica_segmento(termo),
+            if antigas_primeiro {
+                "&ordem=antigas"
+            } else {
+                ""
+            }
+        ),
+        PedidoMensagens::Fixadas => "fixadas".to_string(),
+    };
+    let url = srv.url(&format!(
+        "/api/conversas/{}/{consulta}",
+        codifica_segmento(conversa)
+    ));
+    let mut r = com_sessao(agente().get(&url), token).call()?;
+    let status = r.status().as_u16();
+    // Pages carry the pictures inside: more than the default limit of ureq.
+    let v: Value = r
+        .body_mut()
+        .with_config()
+        .limit(300 * 1024 * 1024)
+        .read_json()
+        .unwrap_or(Value::Null);
+    if status != 200 {
+        anyhow::bail!("{}", erro_do_corpo(&v, status));
+    }
+    let lista = v["mensagens"]
+        .as_array()
+        .map(|a| a.iter().filter_map(crate::sala::mensagem_de).collect())
+        .unwrap_or_default();
+    Ok((lista, v["mais"].as_bool().unwrap_or(false)))
+}
+
 pub fn encaminha_mensagem(
     srv: &Servidor,
     token: &str,
@@ -1255,6 +1359,8 @@ pub struct TentativaWordle {
 /// O jogo de hoje de quem pergunta. A resposta só vem quando acaba.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq, Default)]
 pub struct EstadoWordle {
+    #[serde(default, deserialize_with = "texto_ou_numero")]
+    pub dia: String,
     #[serde(default)]
     pub numero: i64,
     #[serde(default)]
@@ -1265,6 +1371,21 @@ pub struct EstadoWordle {
     pub tentativas: Vec<TentativaWordle>,
     #[serde(default)]
     pub resposta: Option<String>,
+    /// My statistics. Missing on an older server.
+    #[serde(default)]
+    pub minhas: Option<MinhasWordle>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct MinhasWordle {
+    pub jogos: u32,
+    /// Won games, in percent.
+    pub vitorias: u32,
+    pub atual: u32,
+    pub melhor: u32,
+    /// Wins by number of tries (1 to 6).
+    pub dist: Vec<u32>,
 }
 
 /// Quem do grupo jogou e as cores (nunca as letras).
@@ -1278,6 +1399,9 @@ pub struct JogadorWordle {
     pub n: u32,
     #[serde(default)]
     pub fim: Option<String>,
+    /// Has the board open or tried a word a short while ago.
+    #[serde(default)]
+    pub jogando: bool,
     #[serde(default)]
     pub cores: Vec<String>,
 }
@@ -1292,6 +1416,12 @@ pub struct GrupoWordle {
     pub numero: i64,
     #[serde(default)]
     pub streak: u32,
+    /// Won days, in percent, and the longest streak of the group. Missing on
+    /// an older server.
+    #[serde(default)]
+    pub vitorias: Option<u32>,
+    #[serde(default)]
+    pub melhor: Option<u32>,
     #[serde(default)]
     pub hoje: Vec<JogadorWordle>,
     #[serde(default)]
@@ -1314,10 +1444,11 @@ fn le_json_ou_erro(r: &mut ureq::http::Response<ureq::Body>) -> Result<(u16, Val
     Ok((status, v))
 }
 
+/// `abrir=1` puts me on the group's card before the first try.
 pub fn wordle_estado(srv: &Servidor, token: &str, dia: Option<&str>) -> Result<EstadoWordle> {
-    let mut url = srv.url("/api/wordle");
+    let mut url = srv.url("/api/wordle?abrir=1");
     if let Some(d) = dia {
-        url.push_str(&format!("?dia={}", codifica_segmento(d)));
+        url.push_str(&format!("&dia={}", codifica_segmento(d)));
     }
     let mut r = com_sessao(agente().get(&url), token).call()?;
     let (status, v) = le_json_ou_erro(&mut r)?;
@@ -1371,6 +1502,67 @@ pub fn wordle_grupo(
         anyhow::bail!("{}", erro_do_corpo(&v, status));
     }
     Ok(serde_json::from_value(v)?)
+}
+
+use crate::ui::xadrez::Resposta as RespostaDeXadrez;
+
+/// The game in the answer; a refusal says why and how the game really is.
+fn partida_da_resposta(
+    r: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+) -> RespostaDeXadrez {
+    let sem_rede = |e: String| {
+        log::warn!("[xadrez] {e}");
+        ("Sem resposta do servidor. Tente de novo.".to_string(), None)
+    };
+    let mut r = r.map_err(|e| sem_rede(e.to_string()))?;
+    let (status, v) = le_json_ou_erro(&mut r).map_err(|e| sem_rede(e.to_string()))?;
+    let partida = serde_json::from_value(v["partida"].clone()).map(Box::new);
+    match (status, partida) {
+        (200, Ok(p)) => Ok(p),
+        (200, Err(e)) => Err(sem_rede(e.to_string())),
+        (_, p) => Err((erro_do_corpo(&v, status), p.ok())),
+    }
+}
+
+/// The games of a conversation, open and finished.
+pub fn xadrez_lista(
+    srv: &Servidor,
+    token: &str,
+    conversa: &str,
+) -> Vec<crate::ui::xadrez::Partida> {
+    let url = srv.url(&format!(
+        "/api/conversas/{}/xadrez",
+        codifica_segmento(conversa)
+    ));
+    let lista = com_sessao(agente().get(&url), token)
+        .call()
+        .map_err(|e| e.to_string())
+        .and_then(|mut r| le_json_ou_erro(&mut r).map_err(|e| e.to_string()))
+        .map(|(_, v)| serde_json::from_value(v["partidas"].clone()).unwrap_or_default());
+    lista.unwrap_or_else(|e| {
+        log::warn!("[xadrez] {e}");
+        Vec::new()
+    })
+}
+
+/// Invites the conversation to a game.
+pub fn xadrez_cria(srv: &Servidor, token: &str, conversa: &str, corpo: Value) -> RespostaDeXadrez {
+    let url = srv.url(&format!(
+        "/api/conversas/{}/xadrez",
+        codifica_segmento(conversa)
+    ));
+    partida_da_resposta(com_sessao(agente().post(&url), token).send_json(corpo))
+}
+
+pub fn xadrez_busca(srv: &Servidor, token: &str, id: &str) -> RespostaDeXadrez {
+    let url = srv.url(&format!("/api/xadrez/{}", codifica_segmento(id)));
+    partida_da_resposta(com_sessao(agente().get(&url), token).call())
+}
+
+/// Moves, accepts, gives up...
+pub fn xadrez_age(srv: &Servidor, token: &str, id: &str, corpo: Value) -> RespostaDeXadrez {
+    let url = srv.url(&format!("/api/xadrez/{}", codifica_segmento(id)));
+    partida_da_resposta(com_sessao(agente().post(&url), token).send_json(corpo))
 }
 
 /// Garante a mensagem do Wordle de hoje na conversa (cria se não houver).

@@ -1,6 +1,6 @@
 //! Jogos registrados: os que o app já viu a pessoa jogando e os que ela
 //! adicionou à mão (um programa aberto que deve aparecer como "jogando").
-//! Ficam em `~/.config/lincast-chat/jogos-registrados.json`. Quando o nome é
+//! Ficam em `~/.config/linchat/jogos-registrados.json`. Quando o nome é
 //! igual ou bem parecido com o de um jogo do SteamGridDB, guardamos o nome
 //! certo e o id da capa.
 
@@ -55,7 +55,7 @@ impl Default for JogoRegistrado {
 }
 
 fn caminho() -> Option<PathBuf> {
-    let d = directories::ProjectDirs::from("", "", "lincast-chat")?;
+    let d = directories::ProjectDirs::from("", "", "linchat")?;
     Some(d.config_dir().join("jogos-registrados.json"))
 }
 

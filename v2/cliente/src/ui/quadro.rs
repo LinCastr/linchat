@@ -1,7 +1,8 @@
 use crate::tema;
+use crate::ui::fluido::button;
 use iced::mouse::{self, Cursor};
 use iced::widget::canvas::{self, Action, Canvas, Event, Frame, Geometry, Path, Program, Stroke};
-use iced::widget::{button, column, container, row, slider, space, text};
+use iced::widget::{column, container, row, slider, space, text};
 use iced::{Color, Element, Length, Point, Rectangle, Size, Theme};
 use serde::{Deserialize, Serialize};
 
@@ -101,18 +102,6 @@ pub struct CanvasState {
     desenhando: bool,
 }
 
-fn parse_hex_color(hex: &str) -> Color {
-    let hex = hex.trim_start_matches('#');
-    if hex.len() == 6 {
-        let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(255);
-        let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(255);
-        let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(255);
-        Color::from_rgb8(r, g, b)
-    } else {
-        Color::WHITE
-    }
-}
-
 impl<'a> Program<QuadroMsg> for QuadroCanvasProgram<'a> {
     type State = CanvasState;
 
@@ -171,7 +160,11 @@ impl<'a> Program<QuadroMsg> for QuadroCanvasProgram<'a> {
 
         let geom_historico = self.cache.draw(renderer, bounds.size(), |frame| {
             // Fundo escuro do quadro
-            frame.fill_rectangle(Point::ORIGIN, bounds.size(), tema::cores().palco);
+            frame.fill_rectangle(
+                Point::ORIGIN,
+                bounds.size(),
+                Color::from_rgb8(0x1e, 0x1f, 0x22),
+            );
 
             for traco in self.tracos {
                 desenha_traco_no_frame(frame, traco, bounds.size());
@@ -222,9 +215,9 @@ fn desenha_traco_no_frame(frame: &mut Frame, traco: &Traco, size: Size) {
 
     let cor = if traco.b != 0 {
         // Borracha usa a cor de fundo do quadro no canvas
-        tema::cores().palco
+        Color::from_rgb8(0x1e, 0x1f, 0x22)
     } else {
-        parse_hex_color(&traco.c)
+        tema::parse_hex(&traco.c).unwrap_or(Color::WHITE)
     };
 
     let stroke_width = ((traco.l as f32) * scale_w * 0.4).max(1.5);
@@ -254,28 +247,7 @@ fn desenha_traco_no_frame(frame: &mut Frame, traco: &Traco, size: Size) {
 
 /// Renderiza o modal completo do quadro branco
 pub fn modal_quadro<'a>(estado: &'a EstadoQuadro) -> Element<'a, QuadroMsg> {
-    let topo = row![
-        text("Quadro branco da sala")
-            .size(16)
-            .color(tema::cores().texto),
-        text("Todo mundo da sala desenha junto.")
-            .size(12)
-            .color(tema::cores().texto_fraco),
-        space().width(Length::Fill),
-        button(crate::ui::efeitos::ico(
-            crate::icones::fechar(),
-            14.0,
-            tema::cores().texto_medio
-        ))
-        .on_press(QuadroMsg::Fechar)
-        .style(|_t, _s| button::Style {
-            background: None,
-            text_color: tema::cores().texto_medio,
-            ..Default::default()
-        }),
-    ]
-    .spacing(12)
-    .align_y(iced::Alignment::Center);
+    let topo = crate::ui::efeitos::cabeca_de_janela("Quadro branco", QuadroMsg::Fechar);
 
     let canvas_widget = Canvas::new(QuadroCanvasProgram {
         tracos: &estado.tracos,
@@ -292,12 +264,10 @@ pub fn modal_quadro<'a>(estado: &'a EstadoQuadro) -> Element<'a, QuadroMsg> {
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_t| container::Style {
-            background: Some(tema::cores().palco.into()),
-            border: iced::Border {
-                color: tema::cores().borda,
-                width: 1.0,
-                radius: 8.0.into(),
-            },
+            // The same dark board in every theme: the strokes are shared, and
+            // white ones would vanish on a light board.
+            background: Some(Color::from_rgb8(0x1e, 0x1f, 0x22).into()),
+            border: iced::border::rounded(8),
             ..Default::default()
         });
 
@@ -305,20 +275,20 @@ pub fn modal_quadro<'a>(estado: &'a EstadoQuadro) -> Element<'a, QuadroMsg> {
         .iter()
         .map(|cor_hex| {
             let eh_ativa = *cor_hex == estado.cor_atual && !estado.borracha;
-            let c = parse_hex_color(cor_hex);
+            let c = tema::parse_hex(cor_hex).unwrap_or(Color::WHITE);
             button(text("").size(1))
-                .width(Length::Fixed(24.0))
-                .height(Length::Fixed(24.0))
-                .style(move |_t, _s| button::Style {
+                .width(Length::Fixed(28.0))
+                .height(Length::Fixed(28.0))
+                .style(move |_t, st| button::Style {
                     background: Some(c.into()),
                     border: iced::Border {
-                        color: if eh_ativa {
-                            Color::WHITE
-                        } else {
-                            Color::TRANSPARENT
+                        color: match (eh_ativa, st) {
+                            (true, _) => tema::cores().texto,
+                            (_, button::Status::Active) => tema::cores().elevado,
+                            _ => tema::cores().texto_fraco,
                         },
-                        width: 2.0,
-                        radius: 12.0.into(),
+                        width: 3.0,
+                        radius: 14.0.into(),
                     },
                     ..Default::default()
                 })
@@ -328,50 +298,30 @@ pub fn modal_quadro<'a>(estado: &'a EstadoQuadro) -> Element<'a, QuadroMsg> {
         .collect::<Vec<_>>())
     .spacing(6);
 
-    let botao_borracha = button(
-        text(if estado.borracha {
-            "Borracha (ativa)"
+    let botao_borracha = button(text("Borracha").size(14))
+        .padding([8, 14])
+        .on_press(QuadroMsg::AlternarBorracha)
+        .style(if estado.borracha {
+            tema::botao_primario
         } else {
-            "Borracha"
-        })
-        .size(13),
-    )
-    .on_press(QuadroMsg::AlternarBorracha)
-    .style(move |_t, _s| button::Style {
-        background: Some(if estado.borracha {
-            tema::cores().destaque.into()
-        } else {
-            tema::cores().elevado.into()
-        }),
-        text_color: Color::WHITE,
-        border: iced::Border {
-            radius: 6.0.into(),
-            ..Default::default()
-        },
-        ..Default::default()
-    });
+            tema::botao_secundario
+        });
 
     let controle_espessura = row![
-        text(format!("Espessura: {}px", estado.espessura_atual))
-            .size(12)
+        text(format!("Espessura {}", estado.espessura_atual))
+            .size(13)
             .color(tema::cores().texto_medio),
         slider(1..=24, estado.espessura_atual, QuadroMsg::MudarEspessura)
+            .style(tema::estilo_slider)
             .width(Length::Fixed(120.0)),
     ]
     .spacing(8)
     .align_y(iced::Alignment::Center);
 
-    let botao_limpar = button(text("Limpar tudo").size(13))
+    let botao_limpar = button(text("Limpar tudo").size(14))
+        .padding([8, 14])
         .on_press(QuadroMsg::LimparQuadro)
-        .style(|_t, _s| button::Style {
-            background: Some(tema::cores().perigo.into()),
-            text_color: Color::WHITE,
-            border: iced::Border {
-                radius: 6.0.into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        });
+        .style(tema::botao_perigo);
 
     let barra_ferramentas = row![
         botoes_cores,
@@ -389,22 +339,7 @@ pub fn modal_quadro<'a>(estado: &'a EstadoQuadro) -> Element<'a, QuadroMsg> {
         .width(Length::Fixed(960.0))
         .height(Length::Fixed(600.0));
 
-    container(conteudo)
-        .style(|_t| container::Style {
-            background: Some(tema::cores().lateral.into()),
-            border: iced::Border {
-                color: tema::cores().borda,
-                width: 1.0,
-                radius: 12.0.into(),
-            },
-            shadow: iced::Shadow {
-                color: Color::from_rgba8(0, 0, 0, 0.6),
-                offset: iced::Vector::new(0.0, 8.0),
-                blur_radius: 24.0,
-            },
-            ..Default::default()
-        })
-        .into()
+    container(conteudo).style(tema::flutuante).into()
 }
 
 #[cfg(test)]

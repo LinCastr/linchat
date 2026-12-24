@@ -24,6 +24,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 use crate::api::Servidor;
+use crate::sala::{PRAZO_DE_CONEXAO, PRAZO_DE_SILENCIO};
 
 /// O que o ator precisa para conectar. `Hash` porque identifica a
 /// `Subscription`: trocar de token reinicia o canal.
@@ -47,6 +48,8 @@ pub enum Comando {
         conversa: String,
         uid: String,
     },
+    /// I have seen this conversation up to now (survives closing the app).
+    Lida(String),
 }
 
 impl Comando {
@@ -54,6 +57,7 @@ impl Comando {
         match self {
             Comando::Ligar(c) => json!({"type": "ligar", "conversa": c}),
             Comando::Recusar(c) => json!({"type": "recusar", "conversa": c}),
+            Comando::Lida(c) => json!({"type": "lida", "conversa": c}),
             Comando::TocarDeNovo { conversa, uid } => {
                 json!({"type": "tocar-de-novo", "conversa": conversa, "uid": uid})
             }
@@ -133,6 +137,21 @@ pub struct Conversa {
     pub ultima_mensagem: Option<UltimaMensagem>,
     #[serde(default)]
     pub chamada: ChamadaDaConversa,
+    /// Unread by me, counted by the server (100 = 100 or more).
+    #[serde(default, rename = "naoLidas")]
+    pub nao_lidas: u32,
+}
+
+impl Conversa {
+    /// The other side of a direct conversation; `None` in a group.
+    pub fn outra_pessoa(&self, meu_usuario: Option<&str>) -> Option<&Membro> {
+        if self.tipo == "grupo" {
+            return None;
+        }
+        self.membros
+            .iter()
+            .find(|m| m.usuario.as_deref() != meu_usuario)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -140,6 +159,8 @@ pub enum Evento {
     /// O ator está de pé; guarde o canal para mandar `Comando`s.
     Pronto(mpsc::UnboundedSender<Comando>),
     Conectado,
+    /// A chess game of one of my conversations changed.
+    Xadrez(Box<crate::ui::xadrez::Partida>),
     Desconectado(String),
     /// Retrato completo, vindo de `GET /api/conversas` a cada conexão.
     Lista(Vec<Conversa>),
@@ -153,7 +174,11 @@ pub enum Evento {
         previa: String,
         sys: Option<String>,
         ts: i64,
+        /// A system message that is news to me: a call I missed.
+        conta: bool,
     },
+    /// I read it on another device.
+    Lida(String),
     Chamada {
         conversa: String,
         dentro: Vec<String>,
@@ -188,6 +213,12 @@ pub enum Evento {
         uid: String,
         status_custom: Option<crate::api::StatusCustom>,
     },
+    /// A friend request arrived (`pedido`), mine was accepted (`aceita`) or
+    /// the lists changed.
+    Amizade {
+        caso: String,
+        nome: String,
+    },
     /// Alguém trocou os cosméticos do perfil.
     Cosmeticos {
         uid: String,
@@ -207,6 +238,11 @@ pub fn parse_evento(v: &Value) -> Option<Evento> {
         "conversa-mudou" => serde_json::from_value(v["conversa"].clone())
             .ok()
             .map(Evento::ConversaMudou),
+        "lida" => Some(Evento::Lida(texto("conversa")?)),
+        "amizade" => Some(Evento::Amizade {
+            caso: texto("caso")?,
+            nome: texto("nome")?,
+        }),
         "conversa-saiu" => Some(Evento::ConversaSaiu(texto("conversa")?)),
         "mensagem" => Some(Evento::Mensagem {
             conversa: texto("conversa")?,
@@ -215,6 +251,7 @@ pub fn parse_evento(v: &Value) -> Option<Evento> {
             previa: texto("previa").unwrap_or_default(),
             sys: texto("sys"),
             ts: v["ts"].as_i64().unwrap_or(0),
+            conta: v["conta"].as_bool().unwrap_or(false),
         }),
         "chamada" => Some(Evento::Chamada {
             conversa: texto("conversa")?,
@@ -251,6 +288,9 @@ pub fn parse_evento(v: &Value) -> Option<Evento> {
             conversa: texto("conversa").unwrap_or_default(),
             motivo: texto("motivo").unwrap_or_default(),
         }),
+        "xadrez" => serde_json::from_value(v["partida"].clone())
+            .ok()
+            .map(|p| Evento::Xadrez(Box::new(p))),
         "status-amigo" => Some(Evento::StatusAmigo {
             uid: texto("uid")?,
             status: texto("status")?,
@@ -300,15 +340,21 @@ pub struct EstadoAvisos {
     pub status_amigos: HashMap<String, String>,
     pub atividade_amigos: HashMap<String, Value>,
     /// Quem sou eu, para não contar a minha própria mensagem como não lida.
+    pub uid_da_sessao: Option<String>,
     pub meu_usuario: Option<String>,
     /// A conversa que a pessoa está olhando agora, com a janela em foco.
     /// Mensagem dela chega já lida.
     pub conversa_ativa: Option<String>,
     pub ultimo_erro_toque: Option<String>,
+    cmd: Option<mpsc::UnboundedSender<Comando>>,
 }
 
 impl EstadoAvisos {
     pub fn meu_uid(&self) -> Option<&str> {
+        if self.uid_da_sessao.is_some() {
+            return self.uid_da_sessao.as_deref();
+        }
+        // Server from before `/api/me` told the uid.
         let eu = self.meu_usuario.as_deref()?;
         self.conversas
             .iter()
@@ -318,7 +364,15 @@ impl EstadoAvisos {
     }
 
     pub fn marca_lida(&mut self, conversa: &str) {
-        self.nao_lidas.remove(conversa);
+        if self.nao_lidas.remove(conversa).is_some() {
+            self.avisa_lida(conversa);
+        }
+    }
+
+    fn avisa_lida(&self, conversa: &str) {
+        if let Some(tx) = &self.cmd {
+            let _ = tx.send(Comando::Lida(conversa.into()));
+        }
     }
 
     pub fn total_nao_lidas(&self) -> u32 {
@@ -337,15 +391,35 @@ impl EstadoAvisos {
         } else {
             self.chamadas.remove(&c.id);
         }
+        if c.nao_lidas == 0 {
+            self.nao_lidas.remove(&c.id);
+        } else if self.conversa_ativa.as_ref() == Some(&c.id) {
+            self.avisa_lida(&c.id);
+        } else {
+            self.nao_lidas.insert(c.id.clone(), c.nao_lidas);
+        }
         match self.conversas.iter_mut().find(|x| x.id == c.id) {
             Some(x) => *x = c,
             None => self.conversas.push(c),
         }
+        self.ordena();
+    }
+
+    /// Newest message first, the order the server sends the list in.
+    fn ordena(&mut self) {
+        self.conversas.sort_by_key(|c| {
+            let ultima = c.ultima_mensagem.as_ref().and_then(|m| m.ts);
+            std::cmp::Reverse(ultima.unwrap_or(c.criada_em))
+        });
     }
 
     pub fn aplica(&mut self, ev: &Evento) {
         match ev {
-            Evento::Pronto(_) => {}
+            Evento::Pronto(tx) => self.cmd = Some(tx.clone()),
+            Evento::Xadrez(_) => {}
+            Evento::Lida(conversa) => {
+                self.nao_lidas.remove(conversa);
+            }
             Evento::Conectado => self.conectado = true,
             Evento::Desconectado(_) => {
                 self.conectado = false;
@@ -378,6 +452,7 @@ impl EstadoAvisos {
                 previa,
                 sys,
                 ts,
+                conta,
             } => {
                 if let Some(c) = self.conversas.iter_mut().find(|c| &c.id == conversa) {
                     c.ultima_mensagem = Some(UltimaMensagem {
@@ -387,10 +462,16 @@ impl EstadoAvisos {
                         texto: None,
                         ts: Some(*ts),
                     });
+                    self.ordena();
                 }
                 let minha = uid.as_deref().is_some_and(|u| Some(u) == self.meu_uid());
                 let olhando = self.conversa_ativa.as_deref() == Some(conversa.as_str());
-                if sys.is_none() && !minha && !olhando {
+                if minha {
+                    // Whoever answers has read it (also from another device).
+                    self.nao_lidas.remove(conversa);
+                } else if olhando {
+                    self.avisa_lida(conversa);
+                } else if sys.is_none() || *conta {
                     *self.nao_lidas.entry(conversa.clone()).or_insert(0) += 1;
                 }
             }
@@ -449,6 +530,7 @@ impl EstadoAvisos {
                     m.status = Some(status.clone());
                 }
             }
+            Evento::Amizade { .. } => {} // The app reloads the friends list.
             Evento::Cosmeticos { uid, cosmeticos } => {
                 crate::cosmeticos::define_pessoa(uid, cosmeticos.clone());
             }
@@ -535,13 +617,16 @@ async fn sessao(
             .parse()
             .context("token inválido")?,
     );
-    let (ws, _) = tokio_tungstenite::connect_async(pedido)
+    let (ws, _) = tokio::time::timeout(PRAZO_DE_CONEXAO, tokio_tungstenite::connect_async(pedido))
         .await
+        .context("o servidor não respondeu")?
         .context("não consegui abrir o canal de avisos")?;
     let (mut ws_tx, mut ws_rx) = ws.split();
     *espera = ESPERA_INICIAL;
     ws_tx
-        .send(Message::Text(json!({"type": "avisos"}).to_string().into()))
+        .send(Message::Text(
+            json!({"type": "avisos", "lidas": true}).to_string().into(),
+        ))
         .await?;
 
     // Retrato inicial por HTTP: cobre o que passou enquanto estávamos fora.
@@ -566,8 +651,9 @@ async fn sessao(
                 let Some(cmd) = cmd else { return Ok(Fim::InterfaceFechou) };
                 ws_tx.send(Message::Text(cmd.json().to_string().into())).await?;
             }
-            msg = ws_rx.next() => match msg {
-                Some(Ok(Message::Text(t))) => {
+            msg = tokio::time::timeout(PRAZO_DE_SILENCIO, ws_rx.next()) => match msg {
+                Err(_) => return Ok(Fim::Caiu("o servidor parou de responder".into())),
+                Ok(Some(Ok(Message::Text(t)))) => {
                     let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
                     if v["type"] == "avisos-negado" {
                         return Ok(Fim::Negado);
@@ -578,10 +664,10 @@ async fn sessao(
                         return Ok(Fim::InterfaceFechou);
                     }
                 }
-                Some(Ok(Message::Close(_))) | None => {
+                Ok(Some(Ok(Message::Close(_))) | None) => {
                     return Ok(Fim::Caiu("o servidor fechou o canal".into()));
                 }
-                Some(Err(e)) => return Ok(Fim::Caiu(format!("canal perdido: {e}"))),
+                Ok(Some(Err(e))) => return Ok(Fim::Caiu(format!("canal perdido: {e}"))),
                 _ => {}
             }
         }
@@ -651,6 +737,29 @@ mod testes {
     }
 
     #[test]
+    fn mensagem_nova_leva_a_conversa_para_o_topo() {
+        let conversa = |id: &str, criada_em| Conversa {
+            id: id.into(),
+            criada_em,
+            ..Default::default()
+        };
+        let mut e = EstadoAvisos::default();
+        e.aplica(&Evento::Lista(vec![conversa("a", 30), conversa("b", 20)]));
+        e.aplica(&Evento::ConversaNova(conversa("c", 40)));
+        e.aplica(&Evento::Mensagem {
+            conversa: "b".into(),
+            autor: None,
+            uid: None,
+            previa: "oi".into(),
+            sys: None,
+            ts: 50,
+            conta: false,
+        });
+        let ordem: Vec<_> = e.conversas.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ordem, ["b", "c", "a"]);
+    }
+
+    #[test]
     fn nao_lidas_ignoram_minha_mensagem_sistema_e_conversa_aberta() {
         let mut e = EstadoAvisos {
             meu_usuario: Some("ana".into()),
@@ -667,10 +776,13 @@ mod testes {
             previa: "oi".into(),
             sys: sys.map(String::from),
             ts: 1,
+            conta: false,
         };
         e.aplica(&msg("c1", "local:2", None));
+        e.aplica(&msg("c1", "local:1", None)); // minha: quem responde já leu
+        assert_eq!(e.nao_lidas.get("c1"), None);
         e.aplica(&msg("c1", "local:2", None));
-        e.aplica(&msg("c1", "local:1", None)); // minha
+        e.aplica(&msg("c1", "local:2", None));
         e.aplica(&msg("c1", "local:2", Some("chamada"))); // sistema
         assert_eq!(e.nao_lidas.get("c1"), Some(&2));
         e.conversa_ativa = Some("c2".into());
@@ -679,6 +791,37 @@ mod testes {
         assert_eq!(e.total_nao_lidas(), 2);
         e.marca_lida("c1");
         assert_eq!(e.total_nao_lidas(), 0);
+    }
+
+    #[test]
+    fn unread_comes_from_the_server_and_reading_tells_it() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut e = EstadoAvisos {
+            meu_usuario: Some("ana".into()),
+            conversa_ativa: Some("c2".into()),
+            ..Default::default()
+        };
+        e.aplica(&Evento::Pronto(tx));
+        let com = |id: &str, n| Conversa {
+            nao_lidas: n,
+            ..conversa(id, &[("ana", "local:1"), ("bob", "local:2")])
+        };
+        e.aplica(&Evento::Lista(vec![
+            com("c1", 3),
+            com("c2", 5),
+            com("c3", 1),
+        ]));
+        assert_eq!(e.nao_lidas.get("c1"), Some(&3));
+        assert_eq!(e.nao_lidas.get("c2"), None, "it is on screen");
+        e.marca_lida("c1");
+        e.marca_lida("c1");
+        e.aplica(&Evento::Lida("c3".into()));
+        assert_eq!(e.total_nao_lidas(), 0);
+        let mut ditas = vec![];
+        while let Ok(Comando::Lida(c)) = rx.try_recv() {
+            ditas.push(c);
+        }
+        assert_eq!(ditas, ["c2", "c1"]);
     }
 
     #[test]
@@ -749,16 +892,16 @@ mod testes {
     }
 
     /// Fala com um servidor de verdade. Roda só com `--ignored` e com
-    /// `LINCAST_TESTE_URL` (ex.: `http://localhost:8099`) e
-    /// `LINCAST_TESTE_TOKEN` (cookie `session` de uma conta local).
+    /// `LINCHAT_TESTE_URL` (ex.: `http://localhost:8099`) e
+    /// `LINCHAT_TESTE_TOKEN` (cookie `session` de uma conta local).
     #[tokio::test]
     #[ignore]
     async fn contra_servidor_local() {
         let (Ok(url), Ok(token)) = (
-            std::env::var("LINCAST_TESTE_URL"),
-            std::env::var("LINCAST_TESTE_TOKEN"),
+            std::env::var("LINCHAT_TESTE_URL"),
+            std::env::var("LINCHAT_TESTE_TOKEN"),
         ) else {
-            panic!("defina LINCAST_TESTE_URL e LINCAST_TESTE_TOKEN");
+            panic!("defina LINCHAT_TESTE_URL e LINCHAT_TESTE_TOKEN");
         };
         let entrada = Entrada {
             servidor: Servidor { base: url },

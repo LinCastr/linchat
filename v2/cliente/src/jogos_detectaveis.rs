@@ -1,7 +1,7 @@
 //! Lista pública de jogos detectáveis do Discord (`/api/v9/applications/detectable`).
 //!
 //! Baixada em segundo plano e reduzida a um índice executável → nome do jogo,
-//! guardado em `~/.config/lincast-chat/jogos-detectaveis.json` e renovado a cada 7 dias.
+//! guardado em `~/.config/linchat/jogos-detectaveis.json` e renovado a cada 7 dias.
 //! Sem a lista (offline, primeira execução) a detecção segue só com o que já existia.
 
 use std::collections::HashMap;
@@ -86,7 +86,7 @@ impl Indice {
 }
 
 fn arquivo() -> Option<PathBuf> {
-    let d = directories::ProjectDirs::from("", "", "lincast-chat")?;
+    let d = directories::ProjectDirs::from("", "", "linchat")?;
     Some(d.config_dir().join("jogos-detectaveis.json"))
 }
 

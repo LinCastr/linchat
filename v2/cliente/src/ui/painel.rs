@@ -1,10 +1,9 @@
 //! Painel da direita (C4): no grupo, os membros; na conversa direta, o perfil
 //! da outra pessoa.
 
-use iced::widget::{
-    Column, button, column, container, image, row, scrollable, space, stack, svg, text,
-};
-use iced::{Alignment, Background, Border, ContentFit, Element, Length};
+use crate::ui::fluido::{button, scrollable};
+use iced::widget::{Column, column, container, row, space, text};
+use iced::{Alignment, Background, Border, Element, Length};
 
 use crate::api::Atividade;
 use crate::avisos::{EstadoAvisos, Membro};
@@ -151,7 +150,7 @@ pub(crate) fn bloco_atividade<'a>(a: &Atividade) -> Option<Element<'a, Msg>> {
     )
 }
 
-fn status_de<'a>(m: &'a Membro, avisos: &'a EstadoAvisos) -> &'a str {
+pub fn status_de<'a>(m: &'a Membro, avisos: &'a EstadoAvisos) -> &'a str {
     avisos
         .status_amigos
         .get(&m.uid)
@@ -172,46 +171,51 @@ fn linha_de_membro<'a>(
     m: &'a Membro,
     dono: bool,
     em_chamada: bool,
+    digitando: bool,
     avisos: &'a EstadoAvisos,
 ) -> Element<'a, Msg> {
     let c = tema::cores();
     let st = status_de(m, avisos);
     let offline = st == "offline";
     // Offline bem apagado, como no Discord (lá a linha inteira fica a 30%).
-    let fundo_painel = tema::mistura(c.lateral, c.fundo, 0.45);
+    let fundo_painel = c.fundo;
     let apagado = tema::mistura(c.texto_fraco, fundo_painel, 0.45);
-    let sub: Element<'a, Msg> = if em_chamada {
-        text("Em chamada").size(12).color(c.sucesso_forte).into()
+    let sub = ui::status::Sub::de_pessoa(
+        m.status_custom.as_ref(),
+        atividade_de(m, avisos).as_ref(),
+        "",
+    );
+    // The dot on the picture already says online or offline.
+    let sub: Option<Element<'a, Msg>> = if em_chamada {
+        Some(ui::status::em_uma_chamada("Em uma chamada", 12.0))
     } else {
-        ui::status::sub_widget(
-            &ui::status::Sub::de_pessoa(
-                m.status_custom.as_ref(),
-                atividade_de(m, avisos).as_ref(),
-                ui::status::rotulo_status(st),
-            ),
-            12.0,
-            if offline { apagado } else { c.texto_fraco },
-        )
+        (!sub.vazio()).then(|| {
+            ui::status::sub_widget(&sub, 12.0, if offline { apagado } else { c.texto_fraco })
+        })
     };
     let mut nome = row![ui::nome::nome_de(
         &m.uid,
         &m.name,
-        14.0,
-        if offline { apagado } else { c.texto },
-        negrito()
+        16.0,
+        if offline { apagado } else { c.texto_medio },
+        tema::media()
     )]
     .spacing(6)
     .align_y(Alignment::Center);
     if dono {
         nome = nome.push(ui::moderacao::badge_dono());
     }
-    let alvo = m.usuario.clone().unwrap_or_else(|| m.name.clone());
+    let previa = Msg::AbrePrevia {
+        uid: Some(m.uid.clone()),
+        nome: m.name.clone(),
+        app: false,
+    };
     let foto = ui::avatar::avatar(
         m.avatar.as_deref(),
         &m.uid,
         &m.name,
         32.0,
-        Some(st),
+        Some(if digitando { "digitando" } else { st }),
         fundo_painel,
     );
     let foto: Element<'a, Msg> = if offline {
@@ -230,202 +234,120 @@ fn linha_de_membro<'a>(
     } else {
         foto
     };
-    let conteudo = row![foto, column![nome, sub].spacing(1).width(Length::Fill),]
-        .spacing(10)
-        .align_y(Alignment::Center);
+    let conteudo = row![
+        foto,
+        container(Column::new().push(nome).extend(sub))
+            .width(Length::Fill)
+            .clip(true),
+    ]
+    .spacing(12)
+    .height(ui::coluna::ALTURA_DA_LINHA)
+    .align_y(Alignment::Center);
     let id_hover = format!("memb-{}", m.uid);
     let corpo: Element<'a, Msg> = crate::ui::loja::com_placa(
-        container(conteudo).padding([6, 8]).into(),
+        container(conteudo).padding([0, 8]).into(),
         &m.uid,
         crate::anim::dentro_desde(&id_hover),
-        offline,
+        crate::ui::loja::forca_da_placa(offline, &id_hover),
         fundo_painel,
+        tema::RAIO.into(),
     );
     let btn = button(corpo)
         .width(Length::Fill)
         .padding(0)
         .style(crate::ui::efeitos::item_suave(id_hover.clone(), false))
-        .on_press(Msg::AbrePerfilUsuario(alvo.clone()));
-    iced::widget::mouse_area(btn)
-        .on_press(Msg::AbrePerfilUsuario(alvo))
-        .on_enter(Msg::Hover(id_hover.clone(), true))
-        .on_exit(Msg::Hover(id_hover, false))
-        .on_right_press(Msg::AbreMenuPessoa {
+        .on_press(previa);
+    crate::ui::paira::paira(
+        id_hover,
+        iced::widget::mouse_area(btn).on_right_press(Msg::AbreMenuPessoa {
             uid: m.uid.clone(),
             usuario: m.usuario.clone(),
             nome: m.name.clone(),
-        })
-        .into()
+        }),
+    )
 }
 
-fn lista_de_membros<'a>(info: &InfoConversa<'a>, avisos: &'a EstadoAvisos) -> Element<'a, Msg> {
+fn lista_de_membros<'a>(
+    info: &InfoConversa<'a>,
+    avisos: &'a EstadoAvisos,
+    digitando: &[&str],
+) -> Element<'a, Msg> {
     let c = tema::cores();
     let conv = info.conversa;
     let dentro = avisos.chamadas.get(&conv.id);
-    let mut col = Column::new().spacing(2).padding([16, 8]);
+    let mut col = Column::new()
+        .spacing(2)
+        .padding(iced::Padding::from([20, 8]));
     col = col.push(
         container(
-            text(format!("MEMBROS — {}", conv.membros.len()))
-                .size(tema::TEXTO_ROTULO)
-                .font(negrito())
-                .style(fraco),
+            text(format!("Membros — {}", conv.membros.len()))
+                .size(14)
+                .font(tema::media())
+                .color(c.texto_medio),
         )
-        .padding([4, 8]),
+        .padding(iced::Padding::from([0, 8]).bottom(4)),
     );
     for m in ordena_membros(&conv.membros, avisos) {
         let dono = conv.dono.as_deref() == Some(m.uid.as_str());
         let em_chamada = dentro.is_some_and(|d| d.contains(&m.uid));
-        col = col.push(linha_de_membro(m, dono, em_chamada, avisos));
+        col = col.push(crate::ui::fluido::viaja(
+            format!("membro-{}", m.uid),
+            linha_de_membro(
+                m,
+                dono,
+                em_chamada,
+                digitando.contains(&m.uid.as_str()),
+                avisos,
+            ),
+        ));
     }
-    col = col.push(
-        button(
-            row![
-                svg(icones::usuario_mais())
-                    .width(16)
-                    .height(16)
-                    .style(tema::icone_cor(c.texto)),
-                text("Convidar para grupo privado").size(14),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .padding([8, 12])
-        .style(tema::botao_secundario)
-        .on_press(Msg::AbreAdicionarPessoas(conv.id.clone())),
-    );
     scrollable(col).style(tema::rolagem).into()
 }
 
-fn cartao<'a>(titulo: &'a str, corpo: String) -> Element<'a, Msg> {
-    let c = tema::cores();
-    container(
-        column![
-            text(titulo.to_uppercase())
-                .size(tema::TEXTO_ROTULO)
-                .font(negrito())
-                .style(fraco),
-            text(corpo).size(14),
-        ]
-        .spacing(4),
-    )
-    .padding(12)
-    .width(Length::Fill)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(c.fundo)),
-        border: Border {
-            radius: tema::RAIO_GRANDE.into(),
-            ..Default::default()
-        },
-        ..Default::default()
-    })
-    .into()
-}
-
-fn perfil_da_conversa_direta<'a>(m: &'a Membro, avisos: &'a EstadoAvisos) -> Element<'a, Msg> {
-    let c = tema::cores();
-    let st = status_de(m, avisos);
-    let cor_banner = tema::cor_de_avatar(&m.uid);
-    let banner: Element<'a, Msg> = match m.banner_url.as_deref().and_then(avatar::handle_exibicao) {
-        Some(h) => image(h)
-            .width(Length::Fill)
-            .height(100)
-            .content_fit(ContentFit::Cover)
-            .into(),
-        None => container(space())
-            .width(Length::Fill)
-            .height(100)
+/// The other person's profile beside a direct conversation.
+fn perfil_da_conversa_direta<'a>(
+    m: &'a Membro,
+    info: &InfoConversa<'a>,
+    avisos: &'a EstadoAvisos,
+) -> Element<'a, Msg> {
+    let escolha = crate::cosmeticos::de(&m.uid);
+    let alvo = m.usuario.clone().unwrap_or_else(|| m.name.clone());
+    let dados = ui::previa::DadosPrevia {
+        uid: &m.uid,
+        nome: &m.name,
+        usuario: m.usuario.as_deref(),
+        avatar: m.avatar.as_deref(),
+        banner: m.banner_url.as_deref(),
+        cor: m.cor.as_deref().and_then(ui::perfil::parse_hex_color),
+        status: Some(status_de(m, avisos)),
+        bio: m
+            .bio
+            .as_deref()
+            .or(info.perfil.and_then(|p| p.bio.as_deref())),
+        custom: m.status_custom.as_ref(),
+        perfil: info.perfil,
+        chamada: None,
+        sou_eu: false,
+        atividade: atividade_de(m, avisos),
+        coluna: true,
+        texto: "",
+    };
+    let fundo = ui::loja::fundo_do_cartao(&escolha);
+    let com_tema = escolha.tema.is_some();
+    let perfil: Element<'a, Msg> =
+        container(ui::loja::com_efeito(ui::previa::previa(dados), &escolha))
             .style(move |_| container::Style {
-                background: Some(Background::Color(cor_banner)),
+                background: com_tema.then_some(fundo),
                 ..Default::default()
             })
-            .into(),
-    };
-    let alvo = m.usuario.clone().unwrap_or_else(|| m.name.clone());
-    let escolha = crate::cosmeticos::de(&m.uid);
-    let avatar_btn = button(ui::avatar::avatar_com(
-        m.avatar.as_deref(),
-        &m.uid,
-        &m.name,
-        80.0,
-        Some(st),
-        c.lateral,
-        escolha.decoracao.as_ref().map(|x| x.arquivo.as_str()),
-        true,
-    ))
-    .padding(0)
-    .style(tema::botao_transparente)
-    .on_press(Msg::AbrePerfilUsuario(alvo.clone()));
-
-    // A foto de 80px sobrepõe a base do banner.
-    let topo = stack![
-        column![banner, space().height(40)],
-        container(avatar_btn).padding(iced::Padding {
-            top: 60.0,
-            left: 16.0,
-            ..Default::default()
-        }),
-    ];
-    let mut corpo = Column::new().spacing(12).padding([8, 16]);
-    let nome_btn = button(ui::nome::nome(
-        &m.name,
-        escolha.nome.as_ref(),
-        20.0,
-        c.texto,
-        negrito(),
-    ))
-    .padding(0)
-    .style(move |_, st| button::Style {
-        text_color: if matches!(st, button::Status::Hovered) {
-            c.destaque
-        } else {
-            c.texto
-        },
-        ..Default::default()
-    })
-    .on_press(Msg::AbrePerfilUsuario(alvo.clone()));
-    corpo = corpo.push(nome_btn);
-    if let Some(u) = &m.usuario {
-        corpo = corpo.push(text(format!("@{u}")).size(14).style(fraco));
-    }
-    if let Some(sc) = m.status_custom.as_ref().filter(|s| !s.vencido()) {
-        corpo = corpo.push(
-            row![
-                text(sc.emoji.clone())
-                    .size(14)
-                    .font(crate::tema::FONTE_EMOJI),
-                text(sc.texto.clone()).size(13).style(fraco),
-            ]
-            .spacing(6),
-        );
-    }
-    if let Some(bloco) = atividade_de(m, avisos).as_ref().and_then(bloco_atividade) {
-        corpo = corpo.push(bloco);
-    }
-    corpo = corpo.push(cartao(
-        "Sobre mim",
-        m.bio
-            .clone()
-            .filter(|b| !b.trim().is_empty())
-            .unwrap_or_else(|| "Sem descrição.".into()),
-    ));
-    let fundo = crate::ui::loja::fundo_do_cartao(&escolha);
-    let com_tema = escolha.tema.is_some();
-    let perfil: Element<'a, Msg> = container(crate::ui::loja::com_efeito(
-        column![topo, corpo].into(),
-        &escolha,
-    ))
-    .style(move |_| container::Style {
-        background: com_tema.then_some(fundo),
-        ..Default::default()
-    })
-    .into();
-    let perfil = crate::ui::loja::com_moldura(perfil, &escolha);
-    column![
-        scrollable(perfil).height(Length::Fill).style(tema::rolagem),
+            .into();
+    let corpo = column![
+        scrollable(ui::loja::com_moldura(perfil, &escolha))
+            .height(Length::Fill)
+            .style(tema::rolagem),
         container(
             button(
-                text("Ver Perfil Completo")
+                text("Ver perfil completo")
                     .size(14)
                     .width(Length::Fill)
                     .align_x(Alignment::Center)
@@ -436,27 +358,63 @@ fn perfil_da_conversa_direta<'a>(m: &'a Membro, avisos: &'a EstadoAvisos) -> Ele
             .on_press(Msg::AbrePerfilUsuario(alvo))
         )
         .padding(12),
-    ]
+    ];
+    // A card of its own, 8 px away from everything around it.
+    let c = tema::cores();
+    container(
+        container(corpo)
+            .clip(true)
+            .style(move |_| container::Style {
+                background: Some(c.lateral.into()),
+                border: Border {
+                    color: tema::mistura(c.lateral, c.texto, 0.08),
+                    width: 1.0,
+                    radius: tema::RAIO_GRANDE.into(),
+                },
+                ..Default::default()
+            }),
+    )
+    .padding(8)
     .into()
 }
 
+fn largura_cheia(info: &InfoConversa<'_>) -> f32 {
+    match info.conversa.outra_pessoa(info.meu_usuario) {
+        Some(_) => ui::previa::LARGURA + 18.0,
+        None => 264.0,
+    }
+}
+
+/// Chat narrower than this does not share the row with the panel.
+const CHAT_MINIMO: f32 = 440.0;
+
+/// Does the panel fit beside the chat in a window `janela` wide?
+pub fn cabe(info: &InfoConversa<'_>, janela: f32) -> bool {
+    janela - ui::coluna::LARGURA - largura_cheia(info) >= CHAT_MINIMO
+}
+
+pub const DURACAO: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// How much room the panel takes now (it slides when toggled).
+pub fn largura(info: &InfoConversa<'_>, aberto: bool) -> f32 {
+    let cheia = largura_cheia(info);
+    let falta = crate::anim::progresso("painel-direito").map_or(0.0, |p| (1.0 - p).powi(3));
+    cheia * if aberto { 1.0 - falta } else { falta }
+}
+
 /// O painel completo, já com largura e fundo.
-pub fn painel_direito<'a>(info: &InfoConversa<'a>, avisos: &'a EstadoAvisos) -> Element<'a, Msg> {
-    let conteudo: Element<'a, Msg> = if info.conversa.tipo == "grupo" {
-        lista_de_membros(info, avisos)
-    } else {
-        let outro = info
-            .conversa
-            .membros
-            .iter()
-            .find(|m| m.usuario.as_deref() != info.meu_usuario);
-        match outro {
-            Some(m) => perfil_da_conversa_direta(m, avisos),
-            None => space().into(),
-        }
+pub fn painel_direito<'a>(
+    info: &InfoConversa<'a>,
+    avisos: &'a EstadoAvisos,
+    digitando: &[&str],
+) -> Element<'a, Msg> {
+    let conteudo = match info.conversa.outra_pessoa(info.meu_usuario) {
+        Some(m) => perfil_da_conversa_direta(m, info, avisos),
+        None => lista_de_membros(info, avisos, digitando),
     };
+    let cheia = largura_cheia(info);
     container(conteudo)
-        .width(248)
+        .width(cheia)
         .height(Length::Fill)
         .style(tema::painel_membros)
         .into()

@@ -20,14 +20,14 @@ use libwebrtc::audio_source::AudioSourceOptions;
 use libwebrtc::audio_source::native::NativeAudioSource;
 use tokio::io::AsyncReadExt;
 
-// Formato do que o `concord-audio` escreve no stdout.
+// Formato do que o `linchat-audio` escreve no stdout.
 const TAXA: u32 = 48_000;
 const CANAIS: u32 = 2;
 const AMOSTRAS_10MS: usize = (TAXA / 100 * CANAIS) as usize;
 
 #[derive(Parser)]
 #[command(
-    name = "concord-proto",
+    name = "linchat-prototipo",
     about = "Protótipo de transmissão de tela com áudio (v2)"
 )]
 struct Cli {
@@ -86,7 +86,7 @@ fn main() -> Result<()> {
                 .arg("listar")
                 .status()?;
             if !status.success() {
-                bail!("o concord-audio falhou ({status})");
+                bail!("o linchat-audio falhou ({status})");
             }
             Ok(())
         }
@@ -101,7 +101,7 @@ fn main() -> Result<()> {
             cursor,
             x11,
         } => {
-            // Argumentos repassados ao `concord-audio`; `None` = sem áudio.
+            // Argumentos repassados ao `linchat-audio`; `None` = sem áudio.
             let filtro: Option<Vec<String>> = if todos {
                 Some(vec!["--todos".into()])
             } else if apps.is_empty() {
@@ -184,7 +184,7 @@ fn transmite(
                     .stdout(Stdio::piped())
                     .kill_on_drop(true)
                     .spawn()?;
-                let stdout = filho.stdout.take().expect("stdout do concord-audio");
+                let stdout = filho.stdout.take().expect("stdout do linchat-audio");
                 tokio::spawn(bombeia_audio(filho, stdout, fonte.clone()));
                 Some(fonte)
             }
@@ -215,10 +215,10 @@ fn transmite(
     })
 }
 
-/// O `concord-audio` mora ao lado deste executável.
+/// O `linchat-audio` mora ao lado deste executável.
 fn binario_de_audio() -> Result<PathBuf> {
     let eu = std::env::current_exe()?;
-    let ao_lado = eu.with_file_name("concord-audio");
+    let ao_lado = eu.with_file_name("linchat-audio");
     if !ao_lado.exists() {
         bail!(
             "não achei {} (ele é compilado junto: cargo build)",
@@ -228,7 +228,7 @@ fn binario_de_audio() -> Result<PathBuf> {
     Ok(ao_lado)
 }
 
-/// Lê blocos de 10ms do `concord-audio` e entrega ao libwebrtc. O ritmo é
+/// Lê blocos de 10ms do `linchat-audio` e entrega ao libwebrtc. O ritmo é
 /// dado pelo outro lado, que escreve 100 blocos por segundo.
 async fn bombeia_audio(
     _filho: tokio::process::Child,
@@ -239,7 +239,7 @@ async fn bombeia_audio(
     let mut quadro = AudioFrame::new(TAXA, CANAIS, TAXA / 100);
     loop {
         if stdout.read_exact(&mut bytes).await.is_err() {
-            log::error!("[audio] o concord-audio parou; a transmissão segue sem som");
+            log::error!("[audio] o linchat-audio parou; a transmissão segue sem som");
             return;
         }
         for (s, b) in quadro

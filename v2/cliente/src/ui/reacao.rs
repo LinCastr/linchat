@@ -4,7 +4,8 @@
 //! Cutucadas exibem um banner de destaque alertando o destinatário e
 //! fornecem feedback visual para quem enviou.
 
-use iced::widget::{button, column, container, row, space, text};
+use crate::ui::fluido::button;
+use iced::widget::{column, container, row, space, text};
 use iced::{Alignment, Border, Color, Element, Length};
 
 use crate::ui::chat::EMOJIS_PERMITIDOS;
@@ -55,21 +56,20 @@ pub fn atualiza_cutucada(aviso: &mut Option<AvisoCutucada>, delta_ms: u32) {
 
 /// Renderiza o seletor rápido flutuante de emojis para enviar reação.
 pub fn seletor_reacoes<'a>() -> Element<'a, Msg> {
-    let mut grade = row![].spacing(6).align_y(Alignment::Center);
-
-    for &emoji in EMOJIS_PERMITIDOS {
-        let em_str = emoji.to_string();
-        grade = grade.push(
-            button(text(emoji).size(18).font(crate::tema::FONTE_EMOJI))
-                .padding([4, 6])
-                .style(tema::botao_secundario)
-                .on_press(Msg::EnviarReacao(em_str)),
-        );
-    }
-
-    container(grade)
-        .padding([6, 10])
-        .style(tema::painel_lateral)
+    let linhas = EMOJIS_PERMITIDOS.chunks(8).map(|linha| {
+        row(linha.iter().map(|&emoji| {
+            button(container(text(emoji).size(22).font(crate::tema::FONTE_EMOJI)).center(38))
+                .padding(0)
+                .style(tema::item_de_lista)
+                .on_press(Msg::EnviarReacao(emoji.to_string()))
+                .into()
+        }))
+        .spacing(2)
+        .into()
+    });
+    container(iced::widget::column(linhas).spacing(2))
+        .padding(8)
+        .style(tema::flutuante)
         .into()
 }
 

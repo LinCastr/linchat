@@ -1,13 +1,14 @@
-//! Módulo de layouts e densidade da interface gráfica do Lincast Chat.
+//! Módulo de layouts e densidade da interface gráfica do Linchat.
 //!
 //! Implementa os 5 arranjos de chamada da v1 (Clássico, Chat ao lado, Vídeo cheio,
 //! Lista à direita e Só chat) e 2 níveis de densidade visual (Confortável e Compacta).
 
-use iced::widget::{Column, Row, button, column, text};
+use crate::ui::fluido::button;
+use iced::widget::{Column, Row, column, container, row, space, text};
 use iced::{Alignment, Element, Length};
 use serde::{Deserialize, Serialize};
 
-use crate::{Msg, fraco, negrito, rotulo, tema};
+use crate::{Msg, fraco, negrito, tema};
 
 /// Densidade de espaçamento visual da interface do aplicativo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -30,8 +31,8 @@ impl Densidade {
 
     pub fn descricao(self) -> &'static str {
         match self {
-            Self::Confortavel => "Espaçamentos normais, avatares 32px e barra lateral de 248px",
-            Self::Compacta => "Mais mensagens e pessoas na tela: barra 208px e avatares 26px",
+            Self::Confortavel => "Mais espaço entre as mensagens",
+            Self::Compacta => "Mais mensagens na tela",
         }
     }
 
@@ -73,53 +74,70 @@ impl Densidade {
     }
 }
 
-/// Renderiza o seletor de densidade em formato de cartões interativos.
-pub fn seletor_densidade<'a>(densidade_atual: Densidade) -> Element<'a, Msg> {
-    let mut col = Column::new().spacing(6);
-    col = col.push(rotulo("DENSIDADE VISUAL DA INTERFACE"));
-    col = col.push(
-        text("Ajusta o tamanho dos avatares, espaçamento de mensagens e largura da barra lateral.")
-            .size(12)
-            .style(fraco),
-    );
-
-    let mut linha = Row::new().spacing(8);
+/// Two cards with a few message lines drawn at each spacing.
+pub fn seletor_densidade<'a>(atual: Densidade) -> Element<'a, Msg> {
+    let c = tema::cores();
+    let barra = |larg: f32, alt: f32, raio: f32, cor| {
+        container(space().width(larg).height(alt)).style(move |_| container::Style {
+            background: Some(iced::Background::Color(cor)),
+            border: iced::border::rounded(raio),
+            ..Default::default()
+        })
+    };
+    let mut linha = Row::new().spacing(14);
     for d in Densidade::TODAS {
-        let selecionada = d == densidade_atual;
+        let ativa = d == atual;
+        let (foto, vao, quantas) = match d {
+            Densidade::Confortavel => (22.0, 12, 2),
+            Densidade::Compacta => (15.0, 6, 3),
+        };
+        let mut desenho = Column::new().spacing(vao);
+        for i in 0..quantas {
+            desenho = desenho.push(
+                row![
+                    barra(foto, foto, foto / 2.0, c.texto_fraco),
+                    column![
+                        barra(46.0, 5.0, 2.5, c.texto_medio),
+                        barra(130.0 - 26.0 * i as f32, 5.0, 2.5, c.texto_fraco),
+                    ]
+                    .spacing(5),
+                ]
+                .spacing(9)
+                .align_y(Alignment::Center),
+            );
+        }
         linha = linha.push(
             button(
                 column![
-                    // Selecionado: sem estilo próprio, o texto herda a cor do botão
-                    // primário (antes sumia: `destaque` sobre fundo de destaque).
-                    {
-                        let t = text(d.rotulo()).size(13).font(if selecionada {
-                            negrito()
-                        } else {
-                            crate::tema::FONTE
-                        });
-                        if selecionada { t } else { t.style(fraco) }
-                    },
-                    {
-                        let t = text(d.descricao()).size(11);
-                        if selecionada { t } else { t.style(fraco) }
-                    },
+                    container(desenho).height(62).align_y(Alignment::Center),
+                    text(d.rotulo()).size(15).font(negrito()),
+                    text(d.descricao()).size(13).style(fraco),
                 ]
-                .spacing(3)
-                .align_x(Alignment::Start),
+                .spacing(4),
             )
             .width(Length::FillPortion(1))
-            .padding([8, 12])
-            .style(if selecionada {
-                tema::botao_primario
-            } else {
-                tema::botao_secundario
+            .padding(14)
+            .style(move |_, st| button::Style {
+                background: Some(iced::Background::Color(match st {
+                    button::Status::Active => c.elevado,
+                    _ => c.forte,
+                })),
+                text_color: c.texto,
+                border: iced::Border {
+                    color: if ativa {
+                        c.destaque
+                    } else {
+                        iced::Color::TRANSPARENT
+                    },
+                    width: 2.0,
+                    radius: tema::RAIO_GRANDE.into(),
+                },
+                ..Default::default()
             })
             .on_press(Msg::SelecionaDensidade(d)),
         );
     }
-
-    col = col.push(linha);
-    col.into()
+    linha.into()
 }
 
 #[cfg(test)]

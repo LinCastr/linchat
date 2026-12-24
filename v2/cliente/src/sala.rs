@@ -108,6 +108,9 @@ pub struct Pessoa {
     pub surdo: bool,
     pub apresentando: bool,
     pub com_camera: bool,
+    /// Has the Wordle open.
+    pub no_wordle: bool,
+    pub no_xadrez: bool,
     pub conexao: Option<PeerConnectionState>,
     pub volume: f32,
     pub volume_tela: f32,
@@ -134,7 +137,7 @@ pub struct RespostaA {
     pub texto: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Mensagem {
     pub id: String,
     pub autor: String,
@@ -169,10 +172,14 @@ pub struct MensagemExtra {
     pub quem: Option<String>,
     pub duracao: Option<String>,
     pub perdeu: Vec<String>,
+    /// System message `fixou`: id of the message that was pinned.
+    pub alvo: Option<String>,
     /// Mensagem de "app" (hoje só `wordle`) e o número do jogo do dia.
     pub app: Option<String>,
     pub wordle_numero: Option<i64>,
     pub wordle_dia: Option<String>,
+    /// The chess game of the message (kept in `ui::xadrez`).
+    pub xadrez: Option<String>,
     /// Arquivo anexado (enviado por `/api/arquivo`, baixado por demanda).
     pub arquivo: Option<ArquivoMsg>,
 }
@@ -188,15 +195,31 @@ pub struct ArquivoMsg {
 pub struct Enquete {
     pub pergunta: String,
     pub opcoes: Vec<String>,
+    /// When the voting closes, in ms. The server sets it from the length asked;
+    /// polls from older apps never close.
+    #[serde(default)]
+    pub ate: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MensagemFixada {
-    pub id: String,
-    pub autor: String,
-    pub texto: String,
-    pub fixado_por: String,
-    pub ts: i64,
+impl Enquete {
+    pub fn nova(pergunta: String, opcoes: Vec<String>, horas: u32) -> Self {
+        Self {
+            pergunta,
+            opcoes,
+            ate: Some(agora_ms() + i64::from(horas) * 3_600_000),
+        }
+    }
+}
+
+/// Identifies a message until the server gives it an id.
+pub fn novo_nonce() -> String {
+    format!("{:016x}", fastrand::u64(..))
+}
+
+pub fn agora_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
 }
 
 #[derive(Debug, Clone)]
@@ -207,6 +230,19 @@ pub struct Quadro {
     pub altura: u32,
     /// RGBA, 4 bytes por pixel.
     pub rgba: Vec<u8>,
+}
+
+impl Quadro {
+    /// My own camera, flipped like a mirror when that is on. Only what I see:
+    /// the others get the frame as it is.
+    fn no_espelho(mut self) -> Self {
+        if captura_camera::ESPELHO.load(std::sync::atomic::Ordering::Relaxed) {
+            for linha in self.rgba.chunks_exact_mut(self.largura as usize * 4) {
+                linha.as_chunks_mut::<4>().0.reverse();
+            }
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -221,7 +257,8 @@ pub enum Evento {
         nome: String,
         ativo: bool,
     },
-    Historico(Vec<Mensagem>),
+    /// The newest messages, and whether the server has older ones.
+    Historico(Vec<Mensagem>, bool),
     Chat(Box<Mensagem>),
     MensagemEditada {
         id: String,
@@ -231,7 +268,8 @@ pub enum Evento {
         mencoes_uids: Vec<String>,
     },
     MensagemApagada(String),
-    MensagemFixada(Option<MensagemFixada>),
+    /// Ids of the pinned messages, the last one first.
+    Fixadas(Vec<String>),
     ReacoesAtualizadas {
         id: String,
         reacoes: std::collections::HashMap<String, Vec<String>>,
@@ -253,6 +291,8 @@ pub enum Evento {
     Aviso(String),
     /// A conexão com o servidor voltou: some o aviso de "conexão perdida".
     Reconectado,
+    /// The server has the message of this nonce (or refused it).
+    Enviada(String),
     Recusada(String),
     Caiu(String),
     PttTransmitindo(bool),
@@ -260,7 +300,6 @@ pub enum Evento {
         entradas: Vec<crate::dispositivos::DispositivoAudio>,
         saidas: Vec<crate::dispositivos::DispositivoAudio>,
     },
-    NivelMic(f32),
     Falando {
         id: String,
         falando: bool,
@@ -297,7 +336,6 @@ pub enum Evento {
     },
     SomRecebido {
         de_id: String,
-        de_nome: String,
         id: String,
         /// Volume (0–100) escolhido por quem soltou o som.
         vol: u8,
@@ -326,17 +364,14 @@ pub enum Comando {
     /// App-wide playout volume (1.0 = 100%, up to 2.0).
     VolumeSaida(f32),
     Chat {
+        /// `novo_nonce()`; comes back in `Evento::Enviada`.
+        nonce: String,
         texto: String,
         imagem: Option<ImagemAnexo>,
         gif: Option<String>,
         resposta_a: Option<RespostaA>,
         para: Option<Vec<String>>,
         enquete: Option<Enquete>,
-    },
-    /// Mensagem com um arquivo já enviado por `/api/arquivo`.
-    ChatArquivo {
-        texto: String,
-        arquivo_id: String,
     },
     VotarEnquete {
         id: String,
@@ -353,7 +388,8 @@ pub enum Comando {
         id: String,
         emoji: String,
     },
-    FixarChat(Option<String>),
+    /// Pins the message, or takes it off the pinned ones.
+    FixarChat(String, bool),
     Digitando(bool),
     EntrarNaChamada,
     SairDaChamada,
@@ -395,8 +431,6 @@ pub enum Comando {
     /// Liga/desliga a supressão de ruído (RNNoise) do microfone.
     DefineSupressaoRuido(bool),
     SelecionaDispositivoReproducao(String),
-    IniciaTesteMic,
-    ParaTesteMic,
     AtualizaPerfilSala {
         cor: Option<String>,
         cor_nome: Option<String>,
@@ -408,6 +442,10 @@ pub enum Comando {
     Cutucar(String),
     /// Avisa o dono da transmissão que comecei/parei de assistir.
     Assistindo(String, bool),
+    /// The Wordle was opened or closed here.
+    NoWordle(bool),
+    /// I opened or left the chess.
+    NoXadrez(bool),
     /// Id do som e volume (0–100) do emissor.
     EnviarSom(String, u8),
     EnviarTraco(crate::ui::quadro::Traco),
@@ -519,7 +557,7 @@ pub fn classifica_conexao(perda: Option<f64>, rtt_ms: Option<u64>) -> &'static s
 /// microfone (thread do Pulse) e o som dos apps (task do tokio) ao mesmo tempo:
 /// `audio_send_stream.cc:404 Check failed: !race_checker.RaceDetected()` e o
 /// app aborta. Reproduzido em `tests::corrida_adm_com_som_de_apps`.
-pub fn adiciona_audio_de_tela(
+pub fn adiciona_em_transceptor_novo(
     pc: &PeerConnection,
     audio: &RtcAudioTrack,
     ids: &[impl AsRef<str>],
@@ -535,12 +573,38 @@ pub fn adiciona_audio_de_tela(
     .map(|t| t.sender())
 }
 
+/// Frames per second the picture among `remetentes` goes out with. From the
+/// sender itself: the connection's stats also bring the camera and every share
+/// that already ended, those with 0, and a second share in the same call lost
+/// resolution for no reason.
+async fn fps_enviado(remetentes: &[RtpSender]) -> Option<f64> {
+    for r in remetentes {
+        for s in r.get_stats().await.unwrap_or_default() {
+            if let libwebrtc::stats::RtcStats::OutboundRtp(o) = s
+                && o.stream.kind == "video"
+            {
+                return Some(o.outbound.frames_per_second);
+            }
+        }
+    }
+    None
+}
+
+/// Bandwidth estimate of a screen share, per peer (bits/s). The floor keeps one
+/// hiccup from taking the estimate to 30-100 kbps (1 fps for about a minute).
+const BANDA_MINIMA_TELA: i32 = 600_000;
+const BANDA_INICIAL_TELA: i32 = 2_500_000;
+
 pub fn configura_remetente_tela(
     sender: &RtpSender,
     perfil: captura_tela::PerfilTela,
     degrau: usize,
     reducao_fps: u8,
 ) {
+    // The stream's sound shares the list of senders and has its own rate.
+    if !matches!(sender.track(), Some(MediaStreamTrack::Video(_))) {
+        return;
+    }
     let mut params = sender.parameters();
     params.set_degradation_preference(libwebrtc::rtp_parameters::DegradationPreference::Balanced);
     let bitrate = EscadaBitrate {
@@ -565,6 +629,56 @@ pub fn configura_remetente_tela(
     }
 }
 
+/// Opus targets (bits/s). Without them libwebrtc sends 32 kbps per channel.
+const TAXA_DA_VOZ: u64 = 64_000;
+const TAXA_DO_SOM_DA_TELA: u64 = 160_000;
+
+fn configura_remetente_som(sender: &RtpSender, taxa: u64) {
+    let mut params = sender.parameters();
+    for enc in &mut params.encodings {
+        enc.max_bitrate = Some(taxa);
+    }
+    if let Err(e) = sender.set_parameters(params) {
+        log::warn!("[audio] erro ao aplicar a taxa do som: {e:?}");
+    }
+}
+
+/// Opus is mono unless the receiver asks for stereo in its own description:
+/// asks for it in `local`, only for the sound of the other side's screen.
+fn pede_estereo_da_tela(
+    local: SessionDescription,
+    remota: &str,
+    tipo: SdpType,
+) -> SessionDescription {
+    let mid = |secao: &str| {
+        let l = secao.lines().find(|l| l.starts_with("a=mid:"));
+        l.map(|l| l.trim_end().to_string())
+    };
+    let telas: Vec<String> = remota
+        .split("\r\nm=")
+        .filter(|s| s.starts_with("audio") && s.contains("a=msid:lincast-tela-"))
+        .filter_map(mid)
+        .collect();
+    let texto = local.to_string();
+    let secoes: Vec<String> = texto
+        .split("\r\nm=")
+        .map(|s| {
+            let da_tela = s.starts_with("audio") && mid(s).is_some_and(|m| telas.contains(&m));
+            let opus = s
+                .lines()
+                .find_map(|l| l.strip_prefix("a=rtpmap:")?.strip_suffix(" opus/48000/2"));
+            match opus {
+                Some(pt) if da_tela && !s.contains("stereo=1") => {
+                    let fmtp = format!("a=fmtp:{pt} ");
+                    s.replacen(&fmtp, &format!("{fmtp}stereo=1;"), 1)
+                }
+                _ => s.to_string(),
+            }
+        })
+        .collect();
+    SessionDescription::parse(&secoes.join("\r\nm="), tipo).unwrap_or(local)
+}
+
 // --- ator ------------------------------------------------------------------
 
 enum Interno {
@@ -575,7 +689,6 @@ enum Interno {
     Candidato(String, IceCandidate),
     Estado(String, PeerConnectionState),
     Trilha(String, TrackEvent),
-    NivelMic(f32),
     Falando(String, bool),
     NivelMicLocal(f32),
     NivelRemoto(String, f32),
@@ -585,22 +698,72 @@ enum Interno {
     CicloMic,
     /// A captura de tela de número `n` terminou (por nós ou por fora).
     TelaAcabou(u64),
+    /// The capture of camera number `n` ended (by us or unplugged).
+    CameraAcabou(u64),
+    /// The picker of request `n` closed, with a capture or without one.
+    TelaPronta(
+        u64,
+        PedidoTela,
+        Result<captura_tela::Captura, captura_tela::Falha>,
+    ),
+    /// The sound helper `n` ended by itself.
+    AjudanteParou(u64),
 }
+
+/// What to do with a capture once the person picks what to share.
+struct PedidoTela {
+    apps: Vec<String>,
+    perfil: captura_tela::PerfilTela,
+    auto_bitrate: bool,
+}
+
+/// A running `linchat-audio` and the task that feeds its sound to a source.
+struct Ajudante {
+    n: u64,
+    desde: std::time::Instant,
+    leitor: tokio::task::JoinHandle<()>,
+    _filho: tokio::process::Child,
+}
+
+impl Ajudante {
+    fn novo(n: u64, leitor: tokio::task::JoinHandle<()>, filho: tokio::process::Child) -> Self {
+        Self {
+            n,
+            desde: std::time::Instant::now(),
+            leitor,
+            _filho: filho,
+        }
+    }
+
+    /// Returns only when nothing writes to its source any more: two writers on
+    /// the same sending stream trip libwebrtc's race checker (abort).
+    async fn encerra(mut self) {
+        self.leitor.abort();
+        let _ = (&mut self.leitor).await;
+    }
+}
+
+impl Drop for Ajudante {
+    fn drop(&mut self) {
+        self.leitor.abort();
+    }
+}
+
+/// Quick failures in a row before giving up on a sound helper.
+const TENTATIVAS_DO_AJUDANTE: u8 = 5;
 
 struct Par {
     pc: PeerConnection,
     educado: bool,
     renegociar: bool,
     pendentes: Vec<IceCandidate>,
-    /// Remetente do microfone. Guardado porque `RtpSender::track()` derruba o
-    /// app (SIGSEGV no libwebrtc) em remetente sem trilha, e todo transceptor
-    /// criado pela oferta do outro lado (a tela dele, por exemplo) é um.
-    remetente_mic: Option<RtpSender>,
     remetentes_tela: Vec<RtpSender>,
     remetentes_camera: Vec<RtpSender>,
     trilhas_voz: Vec<RtcAudioTrack>,
     trilhas_tela: Vec<RtcAudioTrack>,
-    monitores_audio: Vec<tokio::task::JoinHandle<()>>,
+    /// Tasks reading the received tracks. A closed connection does not end
+    /// their streams, so they are aborted with the peer.
+    leitores: Vec<tokio::task::JoinHandle<()>>,
     escada_bitrate: EscadaBitrate,
     /// Degraus de resolução tirados para segurar o fps (0 = a do perfil).
     reducao_fps: u8,
@@ -612,7 +775,7 @@ struct Par {
 
 impl Drop for Par {
     fn drop(&mut self) {
-        for h in &self.monitores_audio {
+        for h in &self.leitores {
             h.abort();
         }
     }
@@ -629,13 +792,16 @@ struct Tela {
     /// Apps whose sound goes with the stream (`*` = whole PC).
     apps: Vec<String>,
     perfil: captura_tela::PerfilTela,
+    /// Frames per second the capture was opened with (the profile may ask for less).
+    fps_captura: u32,
     auto_bitrate: bool,
-    filho: Option<tokio::process::Child>,
+    ajudante: Option<Ajudante>,
 }
 
 struct Camera {
     captura: captura_camera::CapturaCamera,
     video: RtcVideoTrack,
+    geracao: u64,
 }
 
 struct Previa {
@@ -652,34 +818,49 @@ struct Ator {
     fabrica: PeerConnectionFactory,
     rtc: RtcConfiguration,
     meu_id: String,
+    /// `meu_id` for the tasks that send my own video to the interface: the id
+    /// changes on every reconnection and they outlive it.
+    id_vivo: std::sync::Arc<std::sync::Mutex<String>>,
     meu_uid: Option<String>,
     meu_nome: String,
     pessoas: BTreeMap<String, Pessoa>,
     pares: HashMap<String, Par>,
     telas_anunciadas: HashSet<String>,
+    /// Owners whose screen this person clicked to watch. Other screens only
+    /// get their first frame converted (the tile needs it), not every frame.
+    no_wordle: bool,
+    no_xadrez: bool,
+    telas_assistidas: std::sync::Arc<std::sync::Mutex<HashSet<String>>>,
     na_chamada: bool,
     mudo: bool,
     surdo: bool,
     /// App-wide playout gain for voices and streams (1.0 = 100%, up to 2.0).
     volume_saida: f32,
     mic: Option<RtcAudioTrack>,
-    /// `concord-audio microfone` quando a supressão de ruído está ligada.
-    mic_filho: Option<tokio::process::Child>,
+    /// Messages sent and not confirmed yet, oldest first.
+    sem_resposta: Vec<Value>,
+    n_ajudante: u64,
+    falhas_do_ajudante: u8,
     id_voz: String,
     id_tela: String,
     id_camera: String,
     tela: Option<Tela>,
     geracao_tela: u64,
+    geracao_camera: u64,
+    /// Capture request waiting for the person to pick (number and when).
+    tela_pedida: Option<(u64, std::time::Instant)>,
     camera: Option<Camera>,
     previa: Option<Previa>,
     ptt_ativo: bool,
     ptt_segurando: bool,
-    teste_mic: Option<(tokio::task::JoinHandle<()>, Option<RtcAudioTrack>)>,
     monitor_mic_local: Option<tokio::task::JoinHandle<()>>,
     meu_falando: bool,
     /// Quadros que a captura de tela entregou na amostra anterior (e quando).
     quadros_tela_antes: Option<(u64, std::time::Instant)>,
     falando_no_mudo: bool,
+    ciclos_sem_mic: u32,
+    /// `escuta::sozinho`, while WebRTC keeps the microphone closed.
+    mic_sozinho: tokio::task::JoinSet<()>,
     inicio_fala_mudo: Option<tokio::time::Instant>,
     ultimo_som_mudo: Option<tokio::time::Instant>,
     detector_eco: crate::eco::DetectorEco,
@@ -705,6 +886,11 @@ pub async fn roda(entrada: Entrada, mut saida: iced::futures::channel::mpsc::Sen
     }
 }
 
+/// Silence that means the connection is dead: the server pings every 25 s.
+/// After a suspend or a Wi-Fi change the socket stays open and nothing arrives.
+pub(crate) const PRAZO_DE_SILENCIO: Duration = Duration::from_secs(60);
+pub(crate) const PRAZO_DE_CONEXAO: Duration = Duration::from_secs(10);
+
 async fn conecta_ws(
     entrada: &Entrada,
     tx_interno: mpsc::UnboundedSender<Interno>,
@@ -718,8 +904,9 @@ async fn conecta_ws(
             .parse()
             .context("token inválido")?,
     );
-    let (ws, _) = tokio_tungstenite::connect_async(pedido)
+    let (ws, _) = tokio::time::timeout(PRAZO_DE_CONEXAO, tokio_tungstenite::connect_async(pedido))
         .await
+        .context("o servidor não respondeu")?
         .context("não consegui conectar na sala")?;
     let (mut ws_tx, mut ws_rx) = ws.split();
 
@@ -743,7 +930,10 @@ async fn conecta_ws(
         let tx = tx_interno.clone();
         tarefas.0.push(tokio::spawn(async move {
             let motivo = loop {
-                match ws_rx.next().await {
+                let Ok(chegou) = tokio::time::timeout(PRAZO_DE_SILENCIO, ws_rx.next()).await else {
+                    break "o servidor parou de responder".to_string();
+                };
+                match chegou {
                     Some(Ok(Message::Text(t))) => {
                         if let Ok(v) = serde_json::from_str::<Value>(&t) {
                             let _ = tx.send(Interno::Servidor(v));
@@ -763,16 +953,51 @@ async fn conecta_ws(
     Ok((tx_ws, tarefas))
 }
 
+/// Connects and joins, trying again until it works. `saida` gets one notice if
+/// it does not work at first.
+async fn conecta_e_entra(
+    entrada: &Entrada,
+    tx: &mpsc::UnboundedSender<Interno>,
+    espectador: bool,
+    // The id before a reconnection, so the server drops the old connection.
+    antes: Option<&str>,
+    saida: &mut iced::futures::channel::mpsc::Sender<Evento>,
+) -> (mpsc::UnboundedSender<Value>, Tarefas) {
+    use iced::futures::SinkExt as _;
+    let mut espera = Duration::from_millis(500);
+    let mut avisou = false;
+    loop {
+        match conecta_ws(entrada, tx.clone()).await {
+            Ok((ws, tarefas)) => {
+                let _ = ws.send(json!({
+                    "type": "join",
+                    "conversa": entrada.sala,
+                    "espectador": espectador,
+                    "antes": antes,
+                }));
+                if avisou {
+                    let _ = saida.send(Evento::Reconectado).await;
+                }
+                return (ws, tarefas);
+            }
+            Err(e) => {
+                log::warn!("[conexao] tentativa falhou ({e:#}); tentando novamente");
+                if !std::mem::replace(&mut avisou, true) {
+                    let aviso = "Sem conexão com o servidor. Tentando de novo…";
+                    let _ = saida.send(Evento::Aviso(aviso.into())).await;
+                }
+            }
+        }
+        tokio::time::sleep(espera).await;
+        espera = (espera * 2).min(Duration::from_secs(5));
+    }
+}
+
 async fn roda_interno(
     entrada: Entrada,
     mut saida: iced::futures::channel::mpsc::Sender<Evento>,
 ) -> Result<()> {
     use iced::futures::SinkExt as _;
-
-    let srv = entrada.servidor.clone();
-    let ice = tokio::task::spawn_blocking(move || busca_ice(&srv)).await?;
-    let mut rtc = RtcConfiguration::default();
-    rtc.ice_servers = ice;
 
     let (tx, mut rx) = mpsc::unbounded_channel::<Interno>();
     let (tx_ui, mut rx_ui) = mpsc::unbounded_channel::<Comando>();
@@ -814,13 +1039,12 @@ async fn roda_interno(
         }));
     }
 
-    let (tx_ws, mut tarefas_ws) = conecta_ws(&entrada, tx.clone()).await?;
-
-    tx_ws.send(json!({
-        "type": "join",
-        "conversa": entrada.sala,
-        "espectador": true,
-    }))?;
+    let ((tx_ws, mut tarefas_ws), ice) = tokio::join!(
+        conecta_e_entra(&entrada, &tx, true, None, &mut saida),
+        busca_ice(&entrada)
+    );
+    let mut rtc = RtcConfiguration::default();
+    rtc.ice_servers = ice.unwrap_or_else(so_stun);
 
     let mut ator = Ator {
         saida,
@@ -829,31 +1053,41 @@ async fn roda_interno(
         fabrica: PeerConnectionFactory::default(),
         rtc,
         meu_id: String::new(),
+        id_vivo: Default::default(),
         meu_uid: None,
         meu_nome: entrada.nome.clone(),
         pessoas: BTreeMap::new(),
         pares: HashMap::new(),
         telas_anunciadas: HashSet::new(),
+        no_wordle: false,
+        no_xadrez: false,
+        telas_assistidas: Default::default(),
         na_chamada: false,
         mudo: false,
         surdo: false,
         volume_saida: crate::prefs_conversas::PrefsConversas::carrega().volume_saida(),
         mic: None,
-        mic_filho: None,
-        id_voz: format!("lincast-voz-{}", aleatorio()),
+        sem_resposta: Vec::new(),
+        n_ajudante: 0,
+        falhas_do_ajudante: 0,
+        id_voz: format!("linchat-voz-{}", aleatorio()),
+        // Old name on purpose: 0.3.x finds the screen by this prefix.
         id_tela: format!("lincast-tela-{}", aleatorio()),
-        id_camera: format!("lincast-cam-{}", aleatorio()),
+        id_camera: format!("linchat-cam-{}", aleatorio()),
         tela: None,
         geracao_tela: 0,
+        geracao_camera: 0,
+        tela_pedida: None,
         camera: None,
         previa: None,
         ptt_ativo: false,
         ptt_segurando: false,
-        teste_mic: None,
         monitor_mic_local: None,
         meu_falando: false,
         quadros_tela_antes: None,
         falando_no_mudo: false,
+        ciclos_sem_mic: 0,
+        mic_sozinho: Default::default(),
         inicio_fala_mudo: None,
         ultimo_som_mudo: None,
         detector_eco: crate::eco::DetectorEco::new(),
@@ -862,13 +1096,8 @@ async fn roda_interno(
     };
 
     let _ = ator.fabrica.acquire_platform_adm();
-    let cfg_audio = crate::dispositivos::carrega_config();
-    if let Some(guid) = &cfg_audio.entrada_guid {
-        crate::dispositivos::aplica_dispositivo_gravacao(&ator.fabrica, guid);
-    }
-    if let Some(guid) = &cfg_audio.saida_guid {
-        crate::dispositivos::aplica_dispositivo_reproducao(&ator.fabrica, guid);
-    }
+    let cfg_audio = crate::dispositivos::aplica_escolhidos(&ator.fabrica);
+    crate::ruido::define_supressao(cfg_audio.supressao_ruido);
 
     while let Some(ev) = rx.recv().await {
         if let Interno::Caiu(motivo) = ev {
@@ -879,28 +1108,25 @@ async fn roda_interno(
             .await;
             tarefas_ws.aborta_todas();
 
-            let mut backoff = std::time::Duration::from_millis(500);
-            loop {
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(std::time::Duration::from_secs(5));
-
-                match conecta_ws(&entrada, tx.clone()).await {
-                    Ok((novo_tx_ws, novas_tarefas_ws)) => {
-                        ator.ws = novo_tx_ws;
-                        tarefas_ws.substitui(novas_tarefas_ws);
-                        let _ = ator.ws.send(json!({
-                            "type": "join",
-                            "conversa": entrada.sala,
-                            "espectador": !ator.na_chamada,
-                        }));
-                        ator.emite(Evento::Reconectado).await;
-                        break;
-                    }
-                    Err(e) => {
-                        log::warn!("[reconexao] tentativa falhou ({e:#}); tentando novamente");
-                    }
-                }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let (ws, tarefas) = {
+                let antes = ator.meu_id.clone();
+                conecta_e_entra(
+                    &entrada,
+                    &tx,
+                    !ator.na_chamada,
+                    Some(&antes),
+                    &mut ator.saida,
+                )
+                .await
+            };
+            ator.ws = ws;
+            tarefas_ws.substitui(tarefas);
+            // The relay credential expires.
+            if let Some(ice) = busca_ice(&entrada).await {
+                ator.rtc.ice_servers = ice;
             }
+            ator.emite(Evento::Reconectado).await;
             continue;
         }
 
@@ -941,10 +1167,17 @@ impl Tarefas {
     }
 }
 
-fn busca_ice(srv: &Servidor) -> Vec<IceServer> {
-    let url = srv.url("/api/ice-config");
-    let lido = (|| -> Result<Vec<IceServer>> {
-        let v: Value = ureq::get(&url).call()?.body_mut().read_json()?;
+/// The server's STUN/TURN list; `None` if it could not be read.
+async fn busca_ice(entrada: &Entrada) -> Option<Vec<IceServer>> {
+    let url = entrada.servidor.url("/api/ice-config");
+    let sessao = format!("session={}", entrada.token);
+    let lido = tokio::task::spawn_blocking(move || -> Result<Vec<IceServer>> {
+        let v: Value = crate::api::agente()
+            .get(&url)
+            .header("Cookie", sessao)
+            .call()?
+            .body_mut()
+            .read_json()?;
         let mut lista = Vec::new();
         for s in v["iceServers"].as_array().context("sem iceServers")? {
             let urls = match &s["urls"] {
@@ -962,18 +1195,23 @@ fn busca_ice(srv: &Servidor) -> Vec<IceServer> {
             });
         }
         Ok(lista)
-    })();
+    })
+    .await;
     match lido {
-        Ok(l) if !l.is_empty() => l,
-        _ => {
-            log::warn!("[ice] não consegui ler {url}; usando só STUN público");
-            vec![IceServer {
-                urls: vec!["stun:stun.l.google.com:19302".into()],
-                username: String::new(),
-                password: String::new(),
-            }]
+        Ok(Ok(l)) if !l.is_empty() => Some(l),
+        outro => {
+            log::warn!("[ice] não consegui ler os servidores ({outro:?}); usando só STUN público");
+            None
         }
     }
+}
+
+fn so_stun() -> Vec<IceServer> {
+    vec![IceServer {
+        urls: vec!["stun:stun.l.google.com:19302".into()],
+        username: String::new(),
+        password: String::new(),
+    }]
 }
 
 /// Resumo de uma SDP pro log: `mid:direção` de cada linha de mídia.
@@ -993,7 +1231,7 @@ fn resumo_sdp(sdp: &str) -> String {
     out.join(" ")
 }
 
-fn mensagem_de(v: &Value) -> Option<Mensagem> {
+pub(crate) fn mensagem_de(v: &Value) -> Option<Mensagem> {
     if let Some(tipo) = v["sys"].as_str() {
         let texto = v["texto"].as_str().unwrap_or("").to_string();
         if texto.is_empty() {
@@ -1022,7 +1260,9 @@ fn mensagem_de(v: &Value) -> Option<Mensagem> {
                 app: None,
                 wordle_numero: None,
                 wordle_dia: None,
+                xadrez: None,
                 arquivo: None,
+                alvo: v["alvo"].as_str().map(String::from),
                 quem: v["quem"].as_str().map(String::from),
                 duracao: v["duracao"].as_str().map(String::from),
                 perdeu: v["perdeu"]
@@ -1052,11 +1292,22 @@ fn mensagem_de(v: &Value) -> Option<Mensagem> {
         if pergunta.is_empty() || opcoes.len() < 2 {
             None
         } else {
-            Some(Enquete { pergunta, opcoes })
+            Some(Enquete {
+                pergunta,
+                opcoes,
+                ate: obj.get("ate").and_then(serde_json::Value::as_i64),
+            })
         }
     });
     let app = v["app"].as_str().map(String::from);
-    if texto.is_empty() && imagem.is_none() && gif.is_none() && enquete.is_none() && app.is_none() {
+    let arquivo = v["arquivo"]["id"].is_string();
+    if texto.is_empty()
+        && imagem.is_none()
+        && gif.is_none()
+        && enquete.is_none()
+        && app.is_none()
+        && !arquivo
+    {
         return None;
     }
     Some(Mensagem {
@@ -1143,6 +1394,13 @@ fn mensagem_de(v: &Value) -> Option<Mensagem> {
                 .as_str()
                 .map(String::from)
                 .or_else(|| v["wordle"]["dia"].as_i64().map(|n| n.to_string())),
+            xadrez: v["xadrez"]["id"].as_str().map(|id| {
+                if let Ok(p) = serde_json::from_value(v["xadrez"].clone()) {
+                    crate::ui::xadrez::guarda(p);
+                }
+                id.to_string()
+            }),
+            quem: v["wordle"]["por"]["name"].as_str().map(String::from),
             arquivo: v["arquivo"]["id"].as_str().map(|id| ArquivoMsg {
                 id: id.to_string(),
                 nome: v["arquivo"]["nome"]
@@ -1175,6 +1433,21 @@ impl Ator {
         let _ = self.ws.send(v);
     }
 
+    /// The server answered the message `nonce` (it has it, or refused it).
+    async fn respondida(&mut self, nonce: &Value) {
+        self.sem_resposta.retain(|v| v["nonce"] != *nonce);
+        if let Some(n) = nonce.as_str() {
+            self.emite(Evento::Enviada(n.into())).await;
+        }
+    }
+
+    /// A message kept until the server says it has it: written to a connection
+    /// that is already dead (Wi-Fi gone), it would be lost in silence.
+    fn envia_confirmada(&mut self, v: Value) {
+        self.sem_resposta.push(v.clone());
+        self.envia(v);
+    }
+
     /// Applies the person's voice/stream volume times the app output volume to
     /// their received tracks. 0 disables the track; above that the gain goes to
     /// the libwebrtc playout (`set_volume`, which accepts up to 10×).
@@ -1182,10 +1455,10 @@ impl Ator {
         let (Some(p), Some(par)) = (self.pessoas.get(id), self.pares.get(id)) else {
             return;
         };
-        for (trilhas, vol) in [
-            (&par.trilhas_voz, p.volume),
-            (&par.trilhas_tela, p.volume_tela),
-        ] {
+        // Like the picture, the stream's sound is only for who watches it.
+        let assiste = self.telas_assistidas.lock().unwrap().contains(id);
+        let tela = if assiste { p.volume_tela } else { 0.0 };
+        for (trilhas, vol) in [(&par.trilhas_voz, p.volume), (&par.trilhas_tela, tela)] {
             let ganho = (vol * self.volume_saida) as f64;
             for trilha in trilhas {
                 trilha.set_enabled(ganho > 0.0);
@@ -1236,6 +1509,7 @@ impl Ator {
     }
 
     fn encerra_midia(&mut self) {
+        self.tela_pedida = None;
         let _ = self.cancela_previa_camera();
         for (_, p) in self.pares.drain() {
             p.pc.close();
@@ -1248,10 +1522,6 @@ impl Ator {
         }
         if self.mic.take().is_some() {
             self.fabrica.release_platform_adm();
-        }
-        if let Some((handle, temp_track)) = self.teste_mic.take() {
-            handle.abort();
-            drop(temp_track);
         }
         if let Some(h) = self.monitor_mic_local.take() {
             h.abort();
@@ -1287,10 +1557,6 @@ impl Ator {
                 self.trilha_remota(&id, t);
                 Ok(())
             }
-            Interno::NivelMic(nivel) => {
-                self.emite(Evento::NivelMic(nivel)).await;
-                Ok(())
-            }
             Interno::Falando(id, falando) => {
                 if let Some(p) = self.pessoas.get_mut(&id)
                     && p.falando != falando
@@ -1301,16 +1567,7 @@ impl Ator {
                 Ok(())
             }
             Interno::NivelMicLocal(nivel) => {
-                // Medidor do teste/popup de voz: na chamada, a trilha local
-                // escutada pelo app entrega 0 quadros (`monitor_mic_real`); o
-                // nível certo é este, do `getStats` (ou do leitor do RNNoise).
-                if self.teste_mic.is_some() {
-                    self.emite(Evento::NivelMic(nivel)).await;
-                }
-                let mut mic_ativo = !(self.mudo || self.surdo || self.mudo_forcado);
-                if self.ptt_ativo && mic_ativo {
-                    mic_ativo = self.ptt_segurando;
-                }
+                let mic_ativo = self.mic_aberto();
                 if mic_ativo {
                     if self.falando_no_mudo {
                         self.falando_no_mudo = false;
@@ -1342,7 +1599,10 @@ impl Ator {
                         })
                         .await;
                     }
-                    if nivel > 12.0 {
+                    // Not cancelled here: through speakers it may be their voice.
+                    let eu = &self.meu_id;
+                    let alguem_fala = self.pessoas.iter().any(|(id, p)| id != eu && p.falando);
+                    if nivel > 12.0 && !alguem_fala {
                         if self.inicio_fala_mudo.is_none() {
                             self.inicio_fala_mudo = Some(tokio::time::Instant::now());
                         }
@@ -1385,6 +1645,11 @@ impl Ator {
                 Ok(())
             }
             Interno::CicloQualidade => {
+                // The sound server restarted: the call was silent, both ways.
+                if self.na_chamada && self.fabrica.revive_platform_adm() {
+                    log::warn!("[audio] o som do sistema voltou");
+                    crate::dispositivos::aplica_escolhidos(&self.fabrica);
+                }
                 self.processa_qualidade_e_bitrate().await;
                 Ok(())
             }
@@ -1399,6 +1664,22 @@ impl Ator {
                 }
                 Ok(())
             }
+            Interno::CameraAcabou(n) => {
+                if self.camera.as_ref().is_some_and(|c| c.geracao == n) {
+                    self.para_camera().await;
+                    self.emite(Evento::Aviso("A câmera foi desconectada.".into()))
+                        .await;
+                }
+                Ok(())
+            }
+            Interno::TelaPronta(n, pedido, captura) => {
+                self.tela_escolhida(n, pedido, captura).await;
+                Ok(())
+            }
+            Interno::AjudanteParou(n) => {
+                self.ajudante_parou(n).await;
+                Ok(())
+            }
             Interno::Caiu(_) => Ok(()),
         }
     }
@@ -1408,6 +1689,7 @@ impl Ator {
     async fn comando(&mut self, c: Comando) -> Result<()> {
         match c {
             Comando::Chat {
+                nonce,
                 texto,
                 imagem,
                 gif,
@@ -1434,6 +1716,7 @@ impl Ator {
                             "text": r.texto,
                         });
                     }
+                    let para_alguem = para.is_some();
                     if let Some(p) = para {
                         payload["para"] = json!(p);
                     }
@@ -1441,17 +1724,19 @@ impl Ator {
                         payload["enquete"] = json!({
                             "pergunta": enq.pergunta,
                             "opcoes": enq.opcoes,
+                            "horas": enq
+                                .ate
+                                .map(|a| ((a - agora_ms()) as f64 / 3_600_000.0).round()),
                         });
                     }
-                    self.envia(payload);
+                    // A whisper names connections, which change on reconnect.
+                    if para_alguem {
+                        self.envia(payload);
+                    } else {
+                        payload["nonce"] = json!(nonce);
+                        self.envia_confirmada(payload);
+                    }
                 }
-            }
-            Comando::ChatArquivo { texto, arquivo_id } => {
-                self.envia(json!({
-                    "type": "chat",
-                    "text": texto.trim(),
-                    "arquivoId": arquivo_id,
-                }));
             }
             Comando::VotarEnquete { id, opcao } => {
                 let id = id.trim().to_string();
@@ -1494,12 +1779,8 @@ impl Ator {
                     }));
                 }
             }
-            Comando::FixarChat(id) => {
-                let id_val = id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-                self.envia(json!({
-                    "type": "chat-pin",
-                    "id": id_val,
-                }));
+            Comando::FixarChat(id, fixa) => {
+                self.envia(json!({ "type": "chat-pin", "id": id, "fixa": fixa }));
             }
             Comando::Digitando(d) => {
                 self.envia(json!({
@@ -1551,7 +1832,23 @@ impl Ator {
                     "emoji": emoji,
                 }));
             }
+            Comando::NoWordle(ativo) => {
+                self.no_wordle = ativo;
+                self.envia(json!({ "type": "wordle-state", "active": ativo }));
+            }
+            Comando::NoXadrez(ativo) => {
+                self.no_xadrez = ativo;
+                self.envia(json!({ "type": "xadrez-state", "active": ativo }));
+            }
             Comando::Assistindo(dono, ativo) => {
+                let mut assistidas = self.telas_assistidas.lock().unwrap();
+                if ativo {
+                    assistidas.insert(dono.clone());
+                } else {
+                    assistidas.remove(&dono);
+                }
+                drop(assistidas);
+                self.aplica_volume(&dono);
                 self.envia(json!({
                     "type": "assistindo",
                     "to": dono,
@@ -1644,7 +1941,15 @@ impl Ator {
                 apps,
                 perfil,
                 auto_bitrate,
-            } => self.compartilha_tela(apps, perfil, auto_bitrate).await?,
+            } => {
+                if self.tela.is_none() && self.na_chamada {
+                    self.pede_captura(PedidoTela {
+                        apps,
+                        perfil,
+                        auto_bitrate,
+                    });
+                }
+            }
             Comando::PararTela => self.para_tela().await,
             Comando::AjustaTela {
                 apps,
@@ -1724,6 +2029,8 @@ impl Ator {
             }
             Comando::SelecionaDispositivoGravacao(guid) => {
                 let _ = crate::dispositivos::aplica_dispositivo_gravacao(&self.fabrica, &guid);
+                // Opens again with the new choice.
+                self.mic_sozinho = Default::default();
                 let mut cfg = crate::dispositivos::carrega_config();
                 cfg.entrada_guid = Some(guid.clone());
                 let (entradas, _) = crate::dispositivos::lista_dispositivos(&self.fabrica);
@@ -1731,13 +2038,12 @@ impl Ator {
                     cfg.entrada_nome = Some(d.nome.clone());
                 }
                 crate::dispositivos::salva_config(&cfg);
-                self.troca_mic().await;
             }
             Comando::DefineSupressaoRuido(ligada) => {
                 let mut cfg = crate::dispositivos::carrega_config();
                 cfg.supressao_ruido = ligada;
                 crate::dispositivos::salva_config(&cfg);
-                self.troca_mic().await;
+                crate::ruido::define_supressao(ligada);
             }
             Comando::SelecionaDispositivoReproducao(guid) => {
                 let _ = crate::dispositivos::aplica_dispositivo_reproducao(&self.fabrica, &guid);
@@ -1749,122 +2055,56 @@ impl Ator {
                 }
                 crate::dispositivos::salva_config(&cfg);
             }
-            Comando::IniciaTesteMic => {
-                if self.teste_mic.is_none() {
-                    let (track, temp) = if let Some(m) = &self.mic {
-                        (m.clone(), false)
-                    } else {
-                        (
-                            self.fabrica.create_device_audio_track("lincast-mic-teste"),
-                            true,
-                        )
-                    };
-
-                    let stream = libwebrtc::audio_stream::native::NativeAudioStream::new(
-                        track.clone(),
-                        48000,
-                        1,
-                    );
-                    let tx = self.tx.clone();
-                    let handle = tokio::spawn(async move {
-                        use futures_util::StreamExt;
-                        let mut stream = stream;
-                        let mut ultimo = tokio::time::Instant::now();
-                        let mut acumulado: f32 = 0.0;
-                        while let Some(frame) = stream.next().await {
-                            let mut max_abs: f32 = 0.0;
-                            for &s in frame.data.iter() {
-                                let v = (s as f32).abs() / 32768.0;
-                                if v > max_abs {
-                                    max_abs = v;
-                                }
-                            }
-                            if max_abs > acumulado {
-                                acumulado = max_abs;
-                            }
-                            if ultimo.elapsed() >= std::time::Duration::from_millis(50) {
-                                let nivel = (acumulado.sqrt() * 100.0).clamp(0.0, 100.0);
-                                let _ = tx.send(Interno::NivelMic(nivel));
-                                ultimo = tokio::time::Instant::now();
-                                acumulado = 0.0;
-                            }
-                        }
-                        let _ = tx.send(Interno::NivelMic(0.0));
-                    });
-
-                    self.teste_mic = Some((handle, if temp { Some(track) } else { None }));
-                }
-            }
-            Comando::ParaTesteMic => {
-                if let Some((handle, temp_track)) = self.teste_mic.take() {
-                    handle.abort();
-                    drop(temp_track);
-                    self.emite(Evento::NivelMic(0.0)).await;
-                }
-            }
         }
         Ok(())
     }
 
     fn aplica_mic(&self) {
         if let Some(m) = &self.mic {
-            let mut ligado = !(self.mudo || self.surdo || self.mudo_forcado);
-            if self.ptt_ativo && ligado {
-                ligado = self.ptt_segurando;
-            }
-            m.set_enabled(ligado);
+            m.set_enabled(self.mic_aberto());
         }
     }
 
-    /// Troca o microfone da chamada (outro dispositivo ou supressão de
-    /// ruído ligada/desligada) sem renegociar: só o remetente do microfone.
-    async fn troca_mic(&mut self) {
-        if self.na_chamada && self.mic.is_some() {
-            let novo_mic = self.cria_mic().await;
-            let mut ligado = !(self.mudo || self.surdo);
-            if self.ptt_ativo && ligado {
-                ligado = self.ptt_segurando;
-            }
-            novo_mic.set_enabled(ligado);
-            self.mic = Some(novo_mic.clone());
-            // Só o remetente do microfone: o som da transmissão também é
-            // áudio e não pode virar microfone.
-            for p in self.pares.values() {
-                if let Some(sender) = &p.remetente_mic {
-                    let _ = sender.set_track(Some(MediaStreamTrack::Audio(novo_mic.clone())));
-                }
-            }
-            self.inicia_monitor_mic_local();
-        }
+    fn mic_aberto(&self) -> bool {
+        !(self.mudo || self.surdo || self.mudo_forcado) && (!self.ptt_ativo || self.ptt_segurando)
     }
 
-    /// Microfone novo: pelo RNNoise se a supressão estiver ligada (e o
-    /// `concord-audio` funcionar), senão pelo módulo de áudio do libwebrtc.
-    async fn cria_mic(&mut self) -> RtcAudioTrack {
-        self.mic_filho = None;
-        let cfg = crate::dispositivos::carrega_config();
-        if cfg.supressao_ruido {
-            match inicia_microfone_rnnoise(cfg.entrada_nome.as_deref(), self.tx.clone()) {
-                Ok((fonte, filho)) => {
-                    // A gravação do ADM fica desligada: o microfone agora é
-                    // uma fonte própria (e as duas no mesmo fluxo derrubam o
-                    // app, ver `adiciona_audio_de_tela`).
-                    self.fabrica.set_adm_recording_enabled(false);
-                    self.mic_filho = Some(filho);
-                    return self
-                        .fabrica
-                        .create_audio_track("lincast-mic-rnnoise", fonte);
-                }
-                Err(e) => {
-                    self.emite(Evento::Aviso(format!(
-                        "Supressão de ruído indisponível ({e:#}); usando o microfone normal."
-                    )))
-                    .await;
-                }
-            }
+    /// A sound helper ended by itself (PipeWire restarted, crash): start
+    /// another one, or the person stays mute without knowing.
+    async fn ajudante_parou(&mut self, n: u64) {
+        let da_tela = self
+            .tela
+            .as_ref()
+            .and_then(|t| t.ajudante.as_ref())
+            .filter(|a| a.n == n);
+        let Some(a) = da_tela else {
+            return; // Stopped by us.
+        };
+        if a.desde.elapsed() > Duration::from_secs(10) {
+            self.falhas_do_ajudante = 0;
         }
-        self.fabrica.set_adm_recording_enabled(true);
-        self.fabrica.create_device_audio_track("lincast-mic")
+        self.falhas_do_ajudante += 1;
+        let desiste = self.falhas_do_ajudante > TENTATIVAS_DO_AJUDANTE;
+        log::warn!(
+            "[audio] o linchat-audio {n} parou (falha {})",
+            self.falhas_do_ajudante
+        );
+        if desiste {
+            self.falhas_do_ajudante = 0;
+            if let Some(t) = &mut self.tela {
+                t.ajudante = None;
+                // So that picking the same sound again starts it.
+                t.apps.clear();
+            }
+            self.emite(Evento::Aviso(
+                "O som da transmissão parou. Escolha o som de novo nas configurações da transmissão."
+                    .into(),
+            ))
+            .await;
+        } else {
+            let apps = self.tela.as_ref().map(|t| t.apps.clone());
+            self.troca_som_da_tela(apps.unwrap_or_default()).await;
+        }
     }
 
     async fn entra_na_chamada(&mut self) -> Result<()> {
@@ -1884,8 +2124,8 @@ impl Ator {
             return Ok(());
         }
         self.fabrica.set_adm_playout_enabled(!self.surdo);
-        let mic = self.cria_mic().await;
-        self.mic = Some(mic);
+        self.mic = Some(self.fabrica.create_device_audio_track("linchat-mic"));
+        self.fabrica.set_adm_recording_enabled(true);
         self.aplica_mic();
         self.na_chamada = true;
         self.envia(json!({ "type": "mode-state", "espectador": false }));
@@ -1908,17 +2148,17 @@ impl Ator {
         Ok(())
     }
 
-    /// O nível do próprio microfone vem do `getStats` (`media-source`):
-    /// nesta versão do libwebrtc a trilha local do microfone não entrega
-    /// áudio a quem a escuta no app (0 quadros, ver `monitor_mic_real`).
-    /// O nível é medido mesmo com o microfone mutado (aviso de fala no mudo).
+    /// The level of my own microphone comes from `ruido`: a local track gives
+    /// no sound to whoever listens to it here (see `monitor_mic_real`), and the
+    /// one in `getStats` freezes while muted.
     fn inicia_monitor_mic_local(&mut self) {
         if let Some(h) = self.monitor_mic_local.take() {
             h.abort();
         }
         let tx = self.tx.clone();
         let handle = tokio::spawn(async move {
-            let mut t = tokio::time::interval(std::time::Duration::from_millis(150));
+            // Same pace as `NivelRemoto`: the echo detector compares the two.
+            let mut t = tokio::time::interval(std::time::Duration::from_millis(100));
             loop {
                 t.tick().await;
                 if tx.send(Interno::CicloMic).is_err() {
@@ -1929,37 +2169,22 @@ impl Ator {
         self.monitor_mic_local = Some(handle);
     }
 
-    /// Pede o nível do microfone a uma das conexões, fora do ator.
-    fn mede_mic_local(&self) {
-        if self.mic_filho.is_some() {
-            return; // O nível vem do próprio leitor do RNNoise.
+    fn mede_mic_local(&mut self) {
+        // WebRTC closes the microphone when everybody would get silence.
+        if !self.pares.is_empty() && self.mic_aberto() {
+            self.mic_sozinho = Default::default();
+        } else if self.mic_sozinho.is_empty() {
+            self.mic_sozinho.spawn(crate::escuta::sozinho());
         }
-        let Some(id) = self.mic.as_ref().map(|m| m.id()) else {
+        if let Some(nivel) = crate::ruido::nivel_do_mic() {
+            self.ciclos_sem_mic = 0;
+            let _ = self.tx.send(Interno::NivelMicLocal(nivel));
             return;
-        };
-        let tx = self.tx.clone();
-        let Some(pc) = self.pares.values().next().map(|p| p.pc.clone()) else {
-            // Sozinho na chamada não há estatística: apaga o anel.
-            let _ = tx.send(Interno::NivelMicLocal(0.0));
-            return;
-        };
-        tokio::spawn(async move {
-            let Ok(stats) = pc.get_stats().await else {
-                return;
-            };
-            let nivel = stats.into_iter().find_map(|r| match r {
-                libwebrtc::stats::RtcStats::MediaSource(m)
-                    if m.source.kind == "audio" && m.source.track_identifier == id =>
-                {
-                    Some(m.audio.audio_level as f32)
-                }
-                _ => None,
-            });
-            if let Some(n) = nivel {
-                // Mesma escala do nível dos outros (raiz do pico × 100).
-                let _ = tx.send(Interno::NivelMicLocal((n.sqrt() * 100.0).clamp(0.0, 100.0)));
-            }
-        });
+        }
+        self.ciclos_sem_mic += 1;
+        if self.ciclos_sem_mic == 3 {
+            let _ = self.tx.send(Interno::NivelMicLocal(0.0));
+        }
     }
 
     async fn sai_da_chamada(&mut self) {
@@ -1969,6 +2194,7 @@ impl Ator {
         if let Some(h) = self.monitor_mic_local.take() {
             h.abort();
         }
+        self.mic_sozinho = Default::default();
         self.falando_no_mudo = false;
         self.meu_falando = false;
         self.inicio_fala_mudo = None;
@@ -1986,6 +2212,7 @@ impl Ator {
         if self.camera.is_some() {
             self.para_camera().await;
         }
+        self.tela_pedida = None;
         if self.tela.is_some() {
             self.para_tela().await;
         }
@@ -1996,9 +2223,9 @@ impl Ator {
             }
         }
         self.mic = None;
-        self.mic_filho = None;
         self.fabrica.release_platform_adm();
         self.na_chamada = false;
+        self.telas_assistidas.lock().unwrap().clear();
         self.envia(json!({ "type": "mode-state", "espectador": true }));
         let donos: Vec<String> = self.pessoas.keys().cloned().collect();
         for d in donos {
@@ -2025,7 +2252,6 @@ impl Ator {
         let fio = std::thread::Builder::new()
             .name("previa-cam".into())
             .spawn(move || {
-                use v4l::video::Capture;
                 if let Some(fio) = anterior {
                     let _ = fio.join();
                 }
@@ -2036,16 +2262,10 @@ impl Ator {
                         return;
                     }
                 };
-                let mut fmt = match dev.format() {
+                let fmt = match captura_camera::configura(&dev) {
                     Ok(f) => f,
                     Err(_) => return,
                 };
-                fmt.width = 640;
-                fmt.height = 480;
-                fmt.fourcc = v4l::FourCC::new(b"YUYV");
-                let fmt = dev
-                    .set_format(&fmt)
-                    .unwrap_or_else(|_| dev.format().unwrap_or(fmt));
                 let (w, h) = (fmt.width, fmt.height);
                 let fourcc = fmt.fourcc;
                 let mut stream = match v4l::io::mmap::Stream::with_buffers(
@@ -2065,9 +2285,10 @@ impl Ator {
                 while rx_parar.try_recv().is_err() {
                     let (buf, _) = match stream.next() {
                         Ok(b) => b,
-                        Err(_) => {
-                            std::thread::sleep(Duration::from_millis(20));
-                            continue;
+                        // Unplugged: the next reads fail as well.
+                        Err(e) => {
+                            log::warn!("[previa] a câmera parou: {e}");
+                            return;
                         }
                     };
                     if ultimo.elapsed() < Duration::from_millis(40) {
@@ -2085,8 +2306,10 @@ impl Ator {
                             image::load_from_memory_with_format(buf, image::ImageFormat::Jpeg)
                     {
                         let img_rgba = img.to_rgba8();
-                        rgba.copy_from_slice(img_rgba.as_raw());
-                        ok = true;
+                        ok = img_rgba.dimensions() == (w, h);
+                        if ok {
+                            rgba.copy_from_slice(img_rgba.as_raw());
+                        }
                     }
                     if ok {
                         let q = Quadro {
@@ -2095,7 +2318,8 @@ impl Ator {
                             largura: w,
                             altura: h,
                             rgba: rgba.clone(),
-                        };
+                        }
+                        .no_espelho();
                         // One sender for the whole preview: every clone of a futures
                         // Sender gets its own guaranteed slot, so cloning per frame
                         // made the channel unbounded.
@@ -2131,14 +2355,14 @@ impl Ator {
             if let Some(fio) = previa {
                 let _ = fio.join();
             }
-            captura_camera::inicia(indice, 640, 480, Some(tx_quadro))
+            captura_camera::inicia(indice, Some(tx_quadro))
         })
         .await?
         .map_err(|e| anyhow!("não consegui iniciar a câmera: {e:#}"))?;
 
         let video = self
             .fabrica
-            .create_video_track("concord-cam-video", captura.fonte.clone());
+            .create_video_track("linchat-cam-video", captura.fonte.clone());
         self.envia(json!({ "type": "camera-state", "active": true }));
 
         let ids = [self.id_camera.clone()];
@@ -2151,17 +2375,20 @@ impl Ator {
             }
         }
 
-        let dono = self.meu_id.clone();
+        self.geracao_camera += 1;
+        let (n, tx) = (self.geracao_camera, self.tx.clone());
+        let dono = self.id_vivo.clone();
         let mut saida = self.saida.clone();
         tokio::spawn(async move {
             while let Some((w, h, rgba)) = rx_quadro.recv().await {
                 let quadro = Quadro {
-                    dono: dono.clone(),
+                    dono: dono.lock().unwrap().clone(),
                     de_tela: false,
                     largura: w,
                     altura: h,
                     rgba,
-                };
+                }
+                .no_espelho();
                 // try_send: if the UI is busy the frame is dropped. Awaiting here
                 // let the unbounded capture queue grow until the system ran out of memory.
                 if let Err(e) = saida.try_send(Evento::Quadro(quadro))
@@ -2170,9 +2397,14 @@ impl Ator {
                     break;
                 }
             }
+            let _ = tx.send(Interno::CameraAcabou(n));
         });
 
-        self.camera = Some(Camera { captura, video });
+        self.camera = Some(Camera {
+            captura,
+            video,
+            geracao: n,
+        });
         self.publica_meu_estado().await;
         Ok(())
     }
@@ -2196,41 +2428,124 @@ impl Ator {
         .await;
     }
 
-    async fn compartilha_tela(
-        &mut self,
-        apps: Vec<String>,
-        perfil: captura_tela::PerfilTela,
-        auto_bitrate: bool,
-    ) -> Result<()> {
-        if self.tela.is_some() || !self.na_chamada {
-            return Ok(());
+    /// Opens the system's picker in its own thread: while the person chooses,
+    /// the call (chat, mute, people coming in) goes on.
+    fn pede_captura(&mut self, pedido: PedidoTela) {
+        // A second click with the picker still open does not open another one.
+        if self
+            .tela_pedida
+            .is_some_and(|(_, quando)| quando.elapsed() < Duration::from_secs(5))
+        {
+            return;
         }
-        // O diálogo do portal bloqueia até a pessoa escolher: fora do ator.
+        self.geracao_tela += 1;
+        let n = self.geracao_tela;
+        self.tela_pedida = Some((n, std::time::Instant::now()));
+
+        let (tx_previa, mut rx_previa) = tokio::sync::mpsc::unbounded_channel();
+        let tx = self.tx.clone();
+        let ao_terminar: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let _ = tx.send(Interno::TelaAcabou(n));
+        });
         // Sessão Wayland: portal (o diálogo do sistema). Sessão X11 pura: o
         // capturador lê o servidor X direto, sem diálogo.
-        let fps = perfil.fps();
-        let mut perfil = perfil;
         let x11 =
             std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("DISPLAY").is_some();
-        let (geracao, captura) = self.inicia_captura_tela(fps, x11).await?;
+        let tx = self.tx.clone();
+        // Not `spawn_blocking`: closing the app would wait for the picker.
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::spawn(move || {
+            let _dentro = runtime.enter(); // The video source spawns tasks.
+            let fps = pedido.perfil.fps();
+            let captura = captura_tela::inicia(fps, true, x11, Some(tx_previa), Some(ao_terminar));
+            if let Err(naufrago) = tx.send(Interno::TelaPronta(n, pedido, captura))
+                && let Interno::TelaPronta(_, _, Ok(c)) = naufrago.0
+            {
+                c.para(); // The conversation was closed meanwhile.
+            }
+        });
+        // A própria transmissão também aparece para quem transmite.
+        let dono = self.id_vivo.clone();
+        let mut saida = self.saida.clone();
+        tokio::spawn(async move {
+            while let Some((w, h, rgba)) = rx_previa.recv().await {
+                let quadro = Quadro {
+                    dono: dono.lock().unwrap().clone(),
+                    de_tela: true,
+                    largura: w,
+                    altura: h,
+                    rgba,
+                };
+                // try_send: if the UI is busy the frame is dropped. Awaiting here
+                // let the unbounded capture queue grow until the system ran out of memory.
+                if let Err(e) = saida.try_send(Evento::Quadro(quadro))
+                    && e.is_disconnected()
+                {
+                    break;
+                }
+            }
+        });
+    }
+
+    /// The picker closed.
+    async fn tela_escolhida(
+        &mut self,
+        n: u64,
+        pedido: PedidoTela,
+        captura: Result<captura_tela::Captura, captura_tela::Falha>,
+    ) {
+        if self.tela_pedida.is_none_or(|(p, _)| p != n) {
+            // Left the call or asked again while the picker was open.
+            if let Ok(c) = captura {
+                c.para();
+            }
+            return;
+        }
+        self.tela_pedida = None;
+        match captura {
+            Ok(c) if self.tela.is_some() => self.troca_captura(n, c, pedido).await,
+            Ok(c) => self.comeca_transmissao(n, c, pedido).await,
+            Err(captura_tela::Falha::Cancelada) => log::info!("[tela] escolha cancelada"),
+            Err(captura_tela::Falha::Indisponivel) => {
+                self.emite(Evento::Aviso(
+                    "Não consegui capturar a tela: o portal do sistema (xdg-desktop-portal) não respondeu."
+                        .into(),
+                ))
+                .await;
+            }
+        }
+    }
+
+    async fn comeca_transmissao(
+        &mut self,
+        geracao: u64,
+        captura: captura_tela::Captura,
+        pedido: PedidoTela,
+    ) {
+        let PedidoTela {
+            apps,
+            mut perfil,
+            auto_bitrate,
+        } = pedido;
         // Agora se sabe a altura do que está sendo capturado: o teto de
         // resolução e o de bitrate dependem dela.
         perfil.fonte_altura = captura.resolucao.height;
         let video = self
             .fabrica
-            .create_video_track("concord-tela-video", captura.fonte.clone());
+            .create_video_track("linchat-tela-video", captura.fonte.clone());
 
-        let (audio, fonte_audio, filho) = if apps.is_empty() {
+        self.n_ajudante += 1;
+        let (audio, fonte_audio, ajudante) = if apps.is_empty() {
             (None, None, None)
         } else {
-            match inicia_audio_de_apps(&apps, None) {
-                Ok((fonte, filho)) => (
+            match inicia_audio_de_apps(&apps, None, self.n_ajudante, self.tx.clone()) {
+                Ok((fonte, ajudante)) => (
                     Some(
                         self.fabrica
-                            .create_audio_track("concord-tela-audio", fonte.clone()),
+                            .create_audio_track("linchat-tela-audio", fonte.clone()),
                     ),
                     Some(fonte),
-                    Some(filho),
+                    Some(ajudante),
                 ),
                 Err(e) => {
                     self.emite(Evento::Aviso(format!("Transmitindo sem som: {e:#}")))
@@ -2252,11 +2567,13 @@ impl Ator {
                 .add_track(MediaStreamTrack::Video(video.clone()), &ids)
             {
                 configura_remetente_tela(&s, perfil, 0, 0);
+                par.pc.set_bitrate(BANDA_MINIMA_TELA, BANDA_INICIAL_TELA);
                 par.remetentes_tela.push(s);
             }
             if let Some(a) = &audio
-                && let Ok(s) = adiciona_audio_de_tela(&par.pc, a, &ids)
+                && let Ok(s) = adiciona_em_transceptor_novo(&par.pc, a, &ids)
             {
+                configura_remetente_som(&s, TAXA_DO_SOM_DA_TELA);
                 par.remetentes_tela.push(s);
             }
         }
@@ -2267,55 +2584,12 @@ impl Ator {
             audio,
             fonte_audio,
             apps,
+            fps_captura: perfil.fps(),
             perfil,
             auto_bitrate,
-            filho,
+            ajudante,
         });
         self.publica_meu_estado().await;
-        Ok(())
-    }
-
-    /// Starts a screen capture whose own preview also goes to the UI. The
-    /// portal dialog blocks until the person picks: off the actor.
-    async fn inicia_captura_tela(
-        &mut self,
-        fps: u32,
-        x11: bool,
-    ) -> Result<(u64, captura_tela::Captura)> {
-        let (tx_previa, mut rx_previa) = tokio::sync::mpsc::unbounded_channel();
-        self.geracao_tela += 1;
-        let geracao = self.geracao_tela;
-        let tx = self.tx.clone();
-        let ao_terminar: Box<dyn FnOnce() + Send> = Box::new(move || {
-            let _ = tx.send(Interno::TelaAcabou(geracao));
-        });
-        let captura = tokio::task::spawn_blocking(move || {
-            captura_tela::inicia(fps, true, x11, Some(tx_previa), Some(ao_terminar))
-        })
-        .await?
-        .ok_or_else(|| anyhow!("a captura de tela não começou (cancelada?)"))?;
-        // A própria transmissão também aparece para quem transmite.
-        let dono = self.meu_id.clone();
-        let mut saida = self.saida.clone();
-        tokio::spawn(async move {
-            while let Some((w, h, rgba)) = rx_previa.recv().await {
-                let quadro = Quadro {
-                    dono: dono.clone(),
-                    de_tela: true,
-                    largura: w,
-                    altura: h,
-                    rgba,
-                };
-                // try_send: if the UI is busy the frame is dropped. Awaiting here
-                // let the unbounded capture queue grow until the system ran out of memory.
-                if let Err(e) = saida.try_send(Evento::Quadro(quadro))
-                    && e.is_disconnected()
-                {
-                    break;
-                }
-            }
-        });
-        Ok((geracao, captura))
     }
 
     /// New quality, fps or sound for the running stream. Viewers keep
@@ -2328,51 +2602,58 @@ impl Ator {
         auto_bitrate: bool,
     ) {
         let Some(t) = self.tela.as_ref() else { return };
-        let fps_antes = t.perfil.fps();
         perfil.fonte_altura = t.perfil.fonte_altura;
 
         // More fps than the capture delivers needs a new capture; the encoder
-        // limit alone handles less.
-        if perfil.fps() > fps_antes {
-            let x11 = std::env::var_os("WAYLAND_DISPLAY").is_none()
-                && std::env::var_os("DISPLAY").is_some();
-            match self.inicia_captura_tela(perfil.fps(), x11).await {
-                Ok((geracao, captura)) => {
-                    perfil.fonte_altura = captura.resolucao.height;
-                    let video = self
-                        .fabrica
-                        .create_video_track("concord-tela-video", captura.fonte.clone());
-                    for par in self.pares.values() {
-                        for s in &par.remetentes_tela {
-                            if matches!(s.track(), Some(MediaStreamTrack::Video(_))) {
-                                let _ = s.set_track(Some(MediaStreamTrack::Video(video.clone())));
-                            }
-                        }
-                    }
-                    if let Some(t) = self.tela.as_mut() {
-                        let antiga = std::mem::replace(&mut t.captura, captura);
-                        antiga.para();
-                        t.geracao = geracao;
-                        t.video = video;
-                    }
-                    log::info!("[tela] captura refeita a {} fps", perfil.fps());
-                }
-                Err(e) => {
-                    log::warn!("[tela] não deu para subir o fps: {e:#}");
-                    self.emite(Evento::Aviso(format!(
-                        "Não deu para mudar para {} fps: {e:#}",
-                        perfil.fps()
-                    )))
-                    .await;
-                    perfil.fps = fps_antes;
-                }
-            }
+        // limit alone handles less. The rest applies right away.
+        if perfil.fps() > t.fps_captura {
+            let fps_captura = t.fps_captura;
+            self.pede_captura(PedidoTela {
+                apps: apps.clone(),
+                perfil,
+                auto_bitrate,
+            });
+            perfil.fps = fps_captura;
         }
 
         if self.tela.as_ref().is_some_and(|t| t.apps != apps) {
             self.troca_som_da_tela(apps).await;
         }
 
+        self.aplica_perfil(perfil, auto_bitrate);
+    }
+
+    /// The new capture of `ajusta_tela`: takes the place of the running one.
+    async fn troca_captura(
+        &mut self,
+        geracao: u64,
+        captura: captura_tela::Captura,
+        pedido: PedidoTela,
+    ) {
+        let mut perfil = pedido.perfil;
+        perfil.fonte_altura = captura.resolucao.height;
+        let video = self
+            .fabrica
+            .create_video_track("linchat-tela-video", captura.fonte.clone());
+        for par in self.pares.values() {
+            for s in &par.remetentes_tela {
+                if matches!(s.track(), Some(MediaStreamTrack::Video(_))) {
+                    let _ = s.set_track(Some(MediaStreamTrack::Video(video.clone())));
+                }
+            }
+        }
+        if let Some(t) = self.tela.as_mut() {
+            let antiga = std::mem::replace(&mut t.captura, captura);
+            antiga.para();
+            t.geracao = geracao;
+            t.video = video;
+            t.fps_captura = perfil.fps();
+        }
+        log::info!("[tela] captura refeita a {} fps", perfil.fps());
+        self.aplica_perfil(perfil, pedido.auto_bitrate);
+    }
+
+    fn aplica_perfil(&mut self, perfil: captura_tela::PerfilTela, auto_bitrate: bool) {
         let Some(t) = self.tela.as_mut() else { return };
         t.perfil = perfil;
         t.auto_bitrate = auto_bitrate;
@@ -2396,25 +2677,31 @@ impl Ator {
     async fn troca_som_da_tela(&mut self, apps: Vec<String>) {
         let Some(t) = self.tela.as_mut() else { return };
         // The old helper has to be gone before the new one writes to the same
-        // source: two writers at once trip libwebrtc's race checker.
-        if let Some(mut f) = t.filho.take() {
-            let _ = f.kill().await;
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        // source.
+        if let Some(a) = t.ajudante.take() {
+            a.encerra().await;
         }
         t.apps = apps.clone();
         if apps.is_empty() {
             return;
         }
-        match inicia_audio_de_apps(&apps, t.fonte_audio.clone()) {
-            Ok((fonte, filho)) => {
-                t.filho = Some(filho);
+        self.n_ajudante += 1;
+        match inicia_audio_de_apps(
+            &apps,
+            t.fonte_audio.clone(),
+            self.n_ajudante,
+            self.tx.clone(),
+        ) {
+            Ok((fonte, ajudante)) => {
+                t.ajudante = Some(ajudante);
                 if t.audio.is_none() {
                     let audio = self
                         .fabrica
-                        .create_audio_track("concord-tela-audio", fonte.clone());
+                        .create_audio_track("linchat-tela-audio", fonte.clone());
                     let ids = [self.id_tela.clone()];
                     for par in self.pares.values_mut() {
-                        if let Ok(s) = adiciona_audio_de_tela(&par.pc, &audio, &ids) {
+                        if let Ok(s) = adiciona_em_transceptor_novo(&par.pc, &audio, &ids) {
+                            configura_remetente_som(&s, TAXA_DO_SOM_DA_TELA);
                             par.remetentes_tela.push(s);
                         }
                     }
@@ -2430,12 +2717,18 @@ impl Ator {
     }
 
     async fn para_tela(&mut self) {
+        self.tela_pedida = None;
         let Some(t) = self.tela.take() else { return };
         // Aviso primeiro: é ele que fecha a caixa do outro lado.
         self.envia(json!({ "type": "screen-state", "streamId": self.id_tela, "active": false }));
         for par in self.pares.values_mut() {
             par.escada_bitrate.reinicia();
             par.ultimo_envio = None;
+            (
+                par.reducao_fps,
+                par.amostras_fps_baixo,
+                par.amostras_fps_bom,
+            ) = (0, 0, 0);
             for s in par.remetentes_tela.drain(..) {
                 let _ = par.pc.remove_track(s);
             }
@@ -2543,8 +2836,16 @@ impl Ator {
             let mut enviados = 0u64;
             let mut perdidos_no_envio = 0u64;
             let mut rtt_envio_ms: Option<u64> = None;
-            let mut fps_envio_tela: Option<f64> = None;
+            let fps_envio_tela = fps_enviado(&par.remetentes_tela).await;
 
+            // The pair in use. Any other one with an RTT also has numbers, and
+            // showed the wrong route and latency.
+            let par_em_uso = stats.iter().find_map(|s| match s {
+                libwebrtc::stats::RtcStats::Transport(t) => {
+                    Some(t.transport.selected_candidate_pair_id.as_str())
+                }
+                _ => None,
+            });
             for s in &stats {
                 match s {
                     libwebrtc::stats::RtcStats::InboundRtp(inbound) => {
@@ -2558,9 +2859,6 @@ impl Ator {
                     }
                     libwebrtc::stats::RtcStats::OutboundRtp(out) => {
                         enviados = enviados.saturating_add(out.sent.packets_sent);
-                        if out.stream.kind == "video" && par.remetentes_camera.is_empty() {
-                            fps_envio_tela = Some(out.outbound.frames_per_second);
-                        }
                     }
                     libwebrtc::stats::RtcStats::RemoteInboundRtp(rem) => {
                         perdidos_no_envio = perdidos_no_envio
@@ -2571,8 +2869,7 @@ impl Ator {
                         }
                     }
                     libwebrtc::stats::RtcStats::CandidatePair(cp)
-                        if cp.candidate_pair.nominated
-                            || cp.candidate_pair.current_round_trip_time > 0.0 =>
+                        if par_em_uso == Some(cp.rtc.id.as_str()) =>
                     {
                         if rtt_ms.is_none() && cp.candidate_pair.current_round_trip_time > 0.0 {
                             rtt_ms =
@@ -2605,7 +2902,6 @@ impl Ator {
 
             let rota = id_candidato_remoto
                 .and_then(|id_remota| tipos_candidatos.get(&id_remota).copied())
-                .or_else(|| tipos_candidatos.values().next().copied())
                 .map(|tipo| match tipo {
                     libwebrtc::stats::IceCandidateType::Relay => "via TURN (relay)".to_string(),
                     libwebrtc::stats::IceCandidateType::Host => {
@@ -2705,6 +3001,9 @@ impl Ator {
                             false
                         }
                     } else {
+                        // Neither: the count is of samples in a row.
+                        par.amostras_fps_baixo = 0;
+                        par.amostras_fps_bom = 0;
                         false
                     };
                     if mudou {
@@ -2760,7 +3059,8 @@ impl Ator {
                     self.mudo = true;
                     self.aplica_mic();
                 }
-                self.pessoas.clear();
+                *self.id_vivo.lock().unwrap() = self.meu_id.clone();
+                let antes: Vec<String> = std::mem::take(&mut self.pessoas).into_keys().collect();
                 for p in msg["peers"].as_array().cloned().unwrap_or_default() {
                     let id = p["id"].as_str().unwrap_or("").to_string();
                     let uid = p["uid"].as_str().map(|s| s.to_string());
@@ -2780,6 +3080,8 @@ impl Ator {
                             surdo: p["deafened"].as_bool().unwrap_or(false),
                             apresentando: false,
                             com_camera: false,
+                            no_wordle: false,
+                            no_xadrez: false,
                             conexao: None,
                             volume: vol_voz,
                             volume_tela: vol_tela,
@@ -2808,6 +3110,30 @@ impl Ator {
                     sou_dono: self.sou_dono,
                 })
                 .await;
+                // The server drops the ones it already had.
+                for v in &self.sem_resposta {
+                    self.envia(v.clone());
+                }
+                // After a reconnection my id is another one, and so is that of
+                // whoever reconnected too: their boxes would stay on screen
+                // with the last image. Who is still here keeps the box (the
+                // new connection feeds it) and learns again that I watch.
+                for id in antes {
+                    if self.pessoas.contains_key(&id) {
+                        if self.telas_assistidas.lock().unwrap().contains(&id) {
+                            self.envia(json!({ "type": "assistindo", "to": id, "ativo": true }));
+                        }
+                        continue;
+                    }
+                    self.telas_assistidas.lock().unwrap().remove(&id);
+                    for de_tela in [true, false] {
+                        self.emite(Evento::VideoFechou {
+                            dono: id.clone(),
+                            de_tela,
+                        })
+                        .await;
+                    }
+                }
                 // Meu nome não vem no room-info; vem no eco do primeiro chat
                 // ou do /api/me. Até lá, "você".
                 self.pessoas.insert(
@@ -2826,6 +3152,8 @@ impl Ator {
                         surdo: self.surdo,
                         apresentando: self.tela.is_some(),
                         com_camera: self.camera.is_some(),
+                        no_wordle: self.no_wordle,
+                        no_xadrez: self.no_xadrez,
                         conexao: None,
                         volume: 1.0,
                         volume_tela: 1.0,
@@ -2863,7 +3191,7 @@ impl Ator {
                 if self.mudo || self.surdo {
                     self.envia(json!({
                         "type": "mic-state",
-                        "muted": self.mudo,
+                        "muted": true,
                         "viaDeafen": self.surdo,
                         "resync": true
                     }));
@@ -2888,6 +3216,12 @@ impl Ator {
                         "active": true
                     }));
                 }
+                if self.no_wordle {
+                    self.envia(json!({ "type": "wordle-state", "active": true }));
+                }
+                if self.no_xadrez {
+                    self.envia(json!({ "type": "xadrez-state", "active": true }));
+                }
 
                 self.publica_meu_estado().await;
             }
@@ -2910,6 +3244,8 @@ impl Ator {
                         surdo: false,
                         apresentando: false,
                         com_camera: false,
+                        no_wordle: false,
+                        no_xadrez: false,
                         conexao: None,
                         volume: vol_voz,
                         volume_tela: vol_tela,
@@ -2937,8 +3273,18 @@ impl Ator {
                 if self.camera.is_some() {
                     self.envia(json!({ "type": "camera-state", "active": true }));
                 }
+                if self.no_wordle {
+                    self.envia(json!({ "type": "wordle-state", "active": true }));
+                }
+                if self.no_xadrez {
+                    self.envia(json!({ "type": "xadrez-state", "active": true }));
+                }
+                // Someone reconnecting mid-call joins straight into it: the
+                // offerer is picked by the same id rule as everywhere else, or
+                // both sides wait for the other forever.
                 if self.na_chamada && !esp {
-                    self.cria_par(&id, false)?;
+                    let ofereco = self.meu_id.as_str() > id.as_str();
+                    self.cria_par(&id, ofereco)?;
                 }
                 self.publica_pessoas().await;
             }
@@ -2955,6 +3301,7 @@ impl Ator {
                     if let Some(p) = self.pares.remove(&de) {
                         p.pc.close();
                     }
+                    self.telas_assistidas.lock().unwrap().remove(&de);
                     self.emite(Evento::VideoFechou {
                         dono: de.clone(),
                         de_tela: true,
@@ -2977,6 +3324,7 @@ impl Ator {
             "peer-left" => {
                 let id = msg["id"].as_str().unwrap_or("").to_string();
                 self.detector_eco.esquece_peer(&id);
+                self.telas_assistidas.lock().unwrap().remove(&id);
                 self.pessoas.remove(&id);
                 if let Some(p) = self.pares.remove(&id) {
                     p.pc.close();
@@ -3013,6 +3361,8 @@ impl Ator {
                     self.telas_anunciadas.insert(sid);
                 } else {
                     self.telas_anunciadas.remove(&sid);
+                    // The interface forgets it too: the next stream needs a click.
+                    self.telas_assistidas.lock().unwrap().remove(&de);
                     self.emite(Evento::VideoFechou {
                         dono: de.clone(),
                         de_tela: true,
@@ -3021,6 +3371,18 @@ impl Ator {
                 }
                 if let Some(p) = self.pessoas.get_mut(&de) {
                     p.apresentando = ativa;
+                }
+                self.publica_pessoas().await;
+            }
+            "wordle-state" => {
+                if let Some(p) = self.pessoas.get_mut(&de) {
+                    p.no_wordle = msg["active"].as_bool().unwrap_or(false);
+                }
+                self.publica_pessoas().await;
+            }
+            "xadrez-state" => {
+                if let Some(p) = self.pessoas.get_mut(&de) {
+                    p.no_xadrez = msg["active"].as_bool().unwrap_or(false);
                 }
                 self.publica_pessoas().await;
             }
@@ -3061,7 +3423,8 @@ impl Ator {
                     .as_array()
                     .map(|a| a.iter().filter_map(mensagem_de).collect())
                     .unwrap_or_default();
-                self.emite(Evento::Historico(lista)).await;
+                let mais = msg["more"].as_bool().unwrap_or(false);
+                self.emite(Evento::Historico(lista, mais)).await;
             }
             "chat-edit" => {
                 if let Some(id) = msg["id"].as_str() {
@@ -3128,28 +3491,12 @@ impl Ator {
                 }
             }
             "chat-pin" => {
-                let fixada = if msg["pinned"].is_object() {
-                    let p = &msg["pinned"];
-                    let id = p["id"].as_str().unwrap_or("").to_string();
-                    let autor = p["name"].as_str().unwrap_or("").to_string();
-                    let texto = p["text"].as_str().unwrap_or("").to_string();
-                    let fixado_por = p["by"].as_str().unwrap_or("").to_string();
-                    let ts = p["ts"].as_i64().unwrap_or(0);
-                    if !id.is_empty() {
-                        Some(MensagemFixada {
-                            id,
-                            autor,
-                            texto,
-                            fixado_por,
-                            ts,
-                        })
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                self.emite(Evento::MensagemFixada(fixada)).await;
+                let ids = msg["ids"].as_array().map_or_else(Vec::new, |a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                });
+                self.emite(Evento::Fixadas(ids)).await;
             }
             "voto" => {
                 if let Some(id) = msg["id"].as_str() {
@@ -3183,7 +3530,9 @@ impl Ator {
                     .await;
                 }
             }
+            "chat-ok" => self.respondida(&msg["nonce"]).await,
             "chat-recusado" => {
+                self.respondida(&msg["nonce"]).await;
                 let m = if msg["motivo"] == "imagens" {
                     "Muitas imagens seguidas — espere um minuto antes de mandar outra."
                 } else {
@@ -3281,17 +3630,10 @@ impl Ator {
             }
             "som" => {
                 let id = msg["id"].as_str().unwrap_or("").to_string();
-                let de_nome = msg["name"].as_str().unwrap_or("Alguém").to_string();
                 let de_id = msg["from"].as_str().unwrap_or(&de).to_string();
                 let vol = msg["vol"].as_u64().unwrap_or(40).min(100) as u8;
                 if !id.is_empty() {
-                    self.emite(Evento::SomRecebido {
-                        de_id,
-                        de_nome,
-                        id,
-                        vol,
-                    })
-                    .await;
+                    self.emite(Evento::SomRecebido { de_id, id, vol }).await;
                 }
             }
             "quadro-estado" => {
@@ -3354,12 +3696,11 @@ impl Ator {
         })));
         let mut remetentes_tela = Vec::new();
         let mut remetentes_camera = Vec::new();
-        let mut remetente_mic = None;
         if let Some(m) = &self.mic {
-            remetente_mic = Some(
-                pc.add_track(MediaStreamTrack::Audio(m.clone()), &[self.id_voz.as_str()])
-                    .map_err(|e| anyhow!("add_track mic: {e:?}"))?,
-            );
+            let s = pc
+                .add_track(MediaStreamTrack::Audio(m.clone()), &[self.id_voz.as_str()])
+                .map_err(|e| anyhow!("add_track mic: {e:?}"))?;
+            configura_remetente_som(&s, TAXA_DA_VOZ);
         }
         if let Some(c) = &self.camera {
             let ids = [self.id_camera.as_str()];
@@ -3371,11 +3712,13 @@ impl Ator {
             let ids = [self.id_tela.as_str()];
             if let Ok(s) = pc.add_track(MediaStreamTrack::Video(t.video.clone()), &ids) {
                 configura_remetente_tela(&s, t.perfil, 0, 0);
+                pc.set_bitrate(BANDA_MINIMA_TELA, BANDA_INICIAL_TELA);
                 remetentes_tela.push(s);
             }
             if let Some(a) = &t.audio
-                && let Ok(s) = adiciona_audio_de_tela(&pc, a, &ids)
+                && let Ok(s) = adiciona_em_transceptor_novo(&pc, a, &ids)
             {
+                configura_remetente_som(&s, TAXA_DO_SOM_DA_TELA);
                 remetentes_tela.push(s);
             }
         }
@@ -3391,12 +3734,11 @@ impl Ator {
                 educado: !iniciador,
                 renegociar: precisa_renegociar,
                 pendentes: Vec::new(),
-                remetente_mic,
                 remetentes_tela,
                 remetentes_camera,
                 trilhas_voz: Vec::new(),
                 trilhas_tela: Vec::new(),
-                monitores_audio: Vec::new(),
+                leitores: Vec::new(),
                 escada_bitrate: EscadaBitrate::default(),
                 reducao_fps: 0,
                 amostras_fps_baixo: 0,
@@ -3427,10 +3769,11 @@ impl Ator {
             MediaStreamTrack::Video(video) => {
                 let dono = id.to_string();
                 let mut saida = self.saida.clone();
-                tokio::spawn(async move {
+                let assistidas = self.telas_assistidas.clone();
+                let leitor = tokio::spawn(async move {
                     let mut fluxo = NativeVideoStream::new(video);
-                    // Each RGBA frame is large: convert only what can be shown. The cap
-                    // was 33 ms (30 fps), which made 60 fps streams look like 30.
+                    // Each RGBA frame is large: skip bursts. The gap has to stay well
+                    // under 16 ms, or the jitter of a 60 fps stream loses frames.
                     let mut ultimo = std::time::Instant::now() - Duration::from_secs(1);
                     let mut primeiro_quadro = false;
                     // Frame counts for the log: decoded by libwebrtc, sent to the UI.
@@ -3441,16 +3784,26 @@ impl Ator {
                         if desde.elapsed() >= Duration::from_secs(30) {
                             let s = desde.elapsed().as_secs_f32();
                             log::info!(
-                                "[{dono}] vídeo (de_tela={de_tela}): {:.0} fps recebidos, {:.0} para a tela, {:.0} exibidos (todos), subida p/ GPU {}",
+                                "[{dono}] vídeo (de_tela={de_tela}): {:.0} fps recebidos, {:.0} para a tela, {:.0} exibidos (todos), maior pausa {} ms",
                                 recebidos as f32 / s,
                                 enviados as f32 / s,
                                 crate::ui::video::exibidos_desde_ultima_leitura() as f32 / s,
-                                crate::ui::video::subida_desde_ultima_leitura(),
+                                crate::ui::video::maior_pausa_desde_ultima_leitura().as_millis(),
                             );
                             (recebidos, enviados) = (0, 0);
                             desde = std::time::Instant::now();
                         }
-                        if ultimo.elapsed() < Duration::from_millis(14) {
+                        if ultimo.elapsed() < Duration::from_millis(6) {
+                            continue;
+                        }
+                        // An unwatched screen shows a grey tile: converting
+                        // ~8 MB per frame for it was wasted CPU and GPU upload.
+                        // One frame a second still goes, so the tile exists even
+                        // if a frame is dropped on the way to the interface.
+                        if de_tela
+                            && !assistidas.lock().unwrap().contains(&dono)
+                            && ultimo.elapsed() < Duration::from_secs(1)
+                        {
                             continue;
                         }
                         ultimo = std::time::Instant::now();
@@ -3488,6 +3841,9 @@ impl Ator {
                         }
                     }
                 });
+                if let Some(par) = self.pares.get_mut(id) {
+                    par.leitores.push(leitor);
+                }
             }
             MediaStreamTrack::Audio(audio) => {
                 if let Some(par) = self.pares.get_mut(id) {
@@ -3540,7 +3896,7 @@ impl Ator {
                             }
                             let _ = tx.send(Interno::Falando(alvo, false));
                         });
-                        par.monitores_audio.push(monitor);
+                        par.leitores.push(monitor);
                     }
                 }
                 self.aplica_volume(id);
@@ -3573,6 +3929,8 @@ impl Ator {
             })
             .await
             .map_err(|e| anyhow!("[{id}] create_offer: {e:?}"))?;
+        let remota = pc.current_remote_description().map(|r| r.to_string());
+        let oferta = pede_estereo_da_tela(oferta, &remota.unwrap_or_default(), SdpType::Offer);
         pc.set_local_description(oferta.clone())
             .await
             .map_err(|e| anyhow!("[{id}] set_local(offer): {e:?}"))?;
@@ -3628,6 +3986,7 @@ impl Ator {
                 .create_answer(AnswerOptions::default())
                 .await
                 .map_err(|e| anyhow!("[{id}] create_answer: {e:?}"))?;
+            let resposta = pede_estereo_da_tela(resposta, texto, SdpType::Answer);
             pc.set_local_description(resposta.clone())
                 .await
                 .map_err(|e| anyhow!("[{id}] set_local(answer): {e:?}"))?;
@@ -3667,83 +4026,35 @@ impl Ator {
     }
 }
 
-// --- áudio dos apps (processo concord-audio) --------------------------------
+// --- áudio dos apps (processo linchat-audio) --------------------------------
 
 const TAXA: u32 = 48_000;
 const CANAIS: u32 = 2;
 
-/// Sobe o `concord-audio microfone` (RNNoise) e devolve a fonte mono que
-/// alimenta a trilha do microfone. O nível medido vai para `tx` a cada 100 ms
-/// (o anel verde e o aviso de fala no mudo).
-fn inicia_microfone_rnnoise(
-    alvo: Option<&str>,
-    tx: mpsc::UnboundedSender<Interno>,
-) -> Result<(NativeAudioSource, tokio::process::Child)> {
-    let Some(bin) = crate::portal_tela::acha_concord_audio() else {
-        bail!("concord-audio não encontrado");
-    };
-    let mut cmd = tokio::process::Command::new(bin);
-    cmd.arg("microfone");
-    if let Some(a) = alvo.filter(|a| !a.is_empty() && !a.starts_with("default")) {
-        cmd.args(["--alvo", a]);
-    }
-    let mut filho = cmd.stdout(Stdio::piped()).kill_on_drop(true).spawn()?;
-    let mut stdout = filho.stdout.take().context("stdout do concord-audio")?;
-    let fonte = NativeAudioSource::new(
-        AudioSourceOptions {
-            echo_cancellation: true,
-            noise_suppression: false,
-            auto_gain_control: true,
-        },
-        TAXA,
-        1,
-        0,
-    );
-    let destino = fonte.clone();
-    tokio::spawn(async move {
-        let mut bytes = vec![0u8; (TAXA / 100 * 2) as usize];
-        let mut quadro = AudioFrame::new(TAXA, 1, TAXA / 100);
-        let (mut pico, mut n) = (0f32, 0u32);
-        while stdout.read_exact(&mut bytes).await.is_ok() {
-            for (s, b) in quadro
-                .data
-                .to_mut()
-                .iter_mut()
-                .zip(bytes.as_chunks::<2>().0)
-            {
-                *s = i16::from_le_bytes(*b);
-                pico = pico.max((*s as f32).abs() / 32768.0);
-            }
-            let _ = destino.capture_frame(&quadro).await;
-            n += 1;
-            if n == 10 {
-                let _ = tx.send(Interno::NivelMicLocal(
-                    (pico.sqrt() * 100.0).clamp(0.0, 100.0),
-                ));
-                (pico, n) = (0.0, 0);
-            }
-        }
-        log::warn!("[mic] o concord-audio microfone parou");
-    });
-    Ok((fonte, filho))
-}
+/// Goes with the programs of a stream (like `*`, all of them): no Discord.
+pub const SEM_DISCORD: &str = "-discord";
 
 /// `fonte`: keep feeding the source of a stream that is already going.
 fn inicia_audio_de_apps(
     apps: &[String],
     fonte: Option<NativeAudioSource>,
-) -> Result<(NativeAudioSource, tokio::process::Child)> {
-    let Some(bin) = crate::portal_tela::acha_concord_audio() else {
-        bail!("o som da transmissão precisa do concord-audio, que não foi achado: reinstale o app");
+    n_ajudante: u64,
+    tx: mpsc::UnboundedSender<Interno>,
+) -> Result<(NativeAudioSource, Ajudante)> {
+    let Some(bin) = crate::portal_tela::acha_linchat_audio() else {
+        bail!("o som da transmissão precisa do linchat-audio, que não foi achado: reinstale o app");
     };
     let mut args = vec!["capturar".to_string()];
     if apps.iter().any(|a| a == "*") {
         args.push("--todos".into());
     } else {
-        for a in apps {
+        for a in apps.iter().filter(|a| *a != SEM_DISCORD) {
             args.push("--app".into());
             args.push(a.clone());
         }
+    }
+    if apps.iter().any(|a| a == SEM_DISCORD) {
+        args.push("--sem-discord".into());
     }
     args.push("--excluir-pid".into());
     args.push(std::process::id().to_string());
@@ -3752,7 +4063,7 @@ fn inicia_audio_de_apps(
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
-    let mut stdout = filho.stdout.take().context("stdout do concord-audio")?;
+    let mut stdout = filho.stdout.take().context("stdout do linchat-audio")?;
     // Áudio de tela com os processamentos de voz DESLIGADOS (destroem música).
     let fonte = fonte.unwrap_or_else(|| {
         NativeAudioSource::new(
@@ -3767,7 +4078,7 @@ fn inicia_audio_de_apps(
         )
     });
     let destino = fonte.clone();
-    tokio::spawn(async move {
+    let leitor = tokio::spawn(async move {
         let mut bytes = vec![0u8; (TAXA / 100 * CANAIS * 2) as usize];
         let mut quadro = AudioFrame::new(TAXA, CANAIS, TAXA / 100);
         while stdout.read_exact(&mut bytes).await.is_ok() {
@@ -3781,14 +4092,43 @@ fn inicia_audio_de_apps(
             }
             let _ = destino.capture_frame(&quadro).await;
         }
-        log::warn!("[audio] o concord-audio parou");
+        avisa_parada(n_ajudante, tx).await;
     });
-    Ok((fonte, filho))
+    Ok((fonte, Ajudante::novo(n_ajudante, leitor, filho)))
+}
+
+/// The pause keeps a helper that dies at once from being restarted in a loop.
+async fn avisa_parada(n: u64, tx: mpsc::UnboundedSender<Interno>) {
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let _ = tx.send(Interno::AjudanteParou(n));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_without_text_is_a_message() {
+        let v = json!({ "id": "a", "name": "Ana", "arquivo": { "id": "f", "nome": "x.zip", "tam": 3 } });
+        let m = mensagem_de(&v).expect("shown");
+        assert_eq!(m.extra.arquivo.unwrap().nome, "x.zip");
+        assert!(mensagem_de(&json!({ "id": "a", "name": "Ana" })).is_none());
+    }
+
+    #[test]
+    fn the_mirror_flips_each_line() {
+        let q = Quadro {
+            dono: String::new(),
+            de_tela: false,
+            largura: 2,
+            altura: 2,
+            rgba: (0..16).collect(),
+        };
+        assert_eq!(
+            q.no_espelho().rgba,
+            [4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11]
+        );
+    }
 
     /// Oferta de `de`, resposta de `para`.
     async fn negocia_teste(de: &PeerConnection, para: &PeerConnection) {
@@ -3808,6 +4148,117 @@ mod tests {
             .await
             .expect("local");
         de.set_remote_description(resposta).await.expect("remota");
+    }
+
+    /// What the viewer gets of a stream's sound: rate sent and how much of the
+    /// right channel leaks into the left. `ANTIGO=1`: as in 0.3.1.
+    /// `cargo test -p linchat som_da_transmissao -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore]
+    async fn som_da_transmissao_em_estereo() {
+        let antigo = std::env::var_os("ANTIGO").is_some();
+        let fabrica = PeerConnectionFactory::default();
+        let a = fabrica
+            .create_peer_connection(RtcConfiguration::default())
+            .unwrap();
+        let b = fabrica
+            .create_peer_connection(RtcConfiguration::default())
+            .unwrap();
+        let (tx_a, mut rx_a) = mpsc::unbounded_channel();
+        let (tx_b, mut rx_b) = mpsc::unbounded_channel();
+        a.on_ice_candidate(Some(Box::new(move |c| drop(tx_a.send(c)))));
+        b.on_ice_candidate(Some(Box::new(move |c| drop(tx_b.send(c)))));
+        let (tx_t, mut rx_t) = mpsc::unbounded_channel();
+        b.on_track(Some(Box::new(move |t| drop(tx_t.send(t)))));
+
+        let fonte = NativeAudioSource::new(AudioSourceOptions::default(), TAXA, CANAIS, 0);
+        let som = fabrica.create_audio_track("som", fonte.clone());
+        let s = adiciona_em_transceptor_novo(&a, &som, &["lincast-tela-x"]).unwrap();
+        if !antigo {
+            configura_remetente_som(&s, TAXA_DO_SOM_DA_TELA);
+        }
+
+        let oferta = a.create_offer(opcoes_de_oferta_teste()).await.unwrap();
+        a.set_local_description(oferta.clone()).await.unwrap();
+        b.set_remote_description(oferta.clone()).await.unwrap();
+        let mut resposta = b.create_answer(AnswerOptions::default()).await.unwrap();
+        if !antigo {
+            resposta = pede_estereo_da_tela(resposta, &oferta.to_string(), SdpType::Answer);
+        }
+        b.set_local_description(resposta.clone()).await.unwrap();
+        a.set_remote_description(resposta).await.unwrap();
+        let (a2, b2) = (a.clone(), b.clone());
+        tokio::spawn(async move {
+            while let Some(c) = rx_a.recv().await {
+                let _ = b2.add_ice_candidate(c).await;
+            }
+        });
+        tokio::spawn(async move {
+            while let Some(c) = rx_b.recv().await {
+                let _ = a2.add_ice_candidate(c).await;
+            }
+        });
+        tokio::spawn(async move {
+            let mut i = 0u32;
+            let mut ritmo = tokio::time::interval(Duration::from_millis(10));
+            loop {
+                ritmo.tick().await;
+                let mut q = AudioFrame::new(TAXA, CANAIS, TAXA / 100);
+                for par in q.data.to_mut().chunks_mut(2) {
+                    let t = i as f32 / TAXA as f32 * std::f32::consts::TAU;
+                    par[0] = ((t * 440.0).sin() * 8000.0) as i16;
+                    par[1] = ((t * 3000.0).sin() * 8000.0) as i16;
+                    i += 1;
+                }
+                let _ = fonte.capture_frame(&q).await;
+            }
+        });
+        let MediaStreamTrack::Audio(recebida) = rx_t.recv().await.unwrap().track else {
+            panic!("sem som");
+        };
+        let mut fluxo = libwebrtc::audio_stream::native::NativeAudioStream::new(recebida, 48000, 2);
+        let bytes = async || -> u64 {
+            let l = a.get_stats().await.unwrap();
+            l.iter()
+                .find_map(|r| match r {
+                    libwebrtc::stats::RtcStats::OutboundRtp(o) => Some(o.sent.bytes_sent),
+                    _ => None,
+                })
+                .unwrap_or(0)
+        };
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        while tokio::time::timeout(Duration::from_millis(1), fluxo.next())
+            .await
+            .is_ok()
+        {}
+        let antes = bytes().await;
+        let (mut esq, mut dir) = (Vec::new(), Vec::new());
+        while esq.len() < 48_000 * 2 {
+            let q = fluxo.next().await.unwrap();
+            for p in q.data.chunks(2) {
+                esq.push(f64::from(p[0]));
+                dir.push(f64::from(p[1]));
+            }
+        }
+        let kbps = (bytes().await - antes) as f64 * 8.0 / 2.0 / 1000.0;
+        // Strength of one tone in a channel (Goertzel by hand).
+        let tom = |d: &[f64], hz: f64| {
+            let (mut re, mut im) = (0.0, 0.0);
+            for (i, x) in d.iter().enumerate() {
+                let f = std::f64::consts::TAU * hz * i as f64 / 48_000.0;
+                re += x * f.cos();
+                im += x * f.sin();
+            }
+            (re * re + im * im).sqrt() * 2.0 / d.len() as f64
+        };
+        let (certo, vazou) = (tom(&esq, 440.0), tom(&esq, 3000.0));
+        println!(
+            "{kbps:.0} kbps; esquerda: 440 Hz {certo:.0}, 3 kHz {vazou:.0}; direita: 3 kHz {:.0}",
+            tom(&dir, 3000.0)
+        );
+        if !antigo {
+            assert!(kbps > 100.0 && vazou < certo * 0.1);
+        }
     }
 
     /// As mesmas opções de oferta do app (`negocia`).
@@ -3849,7 +4300,7 @@ mod tests {
     /// (`SO_MONITOR=1`), com chamada local ou sendo a própria trilha enviada
     /// (`NA_ENVIADA=1`); o `audioLevel` do `media-source` no `getStats` mede,
     /// inclusive com a trilha desligada. Fale durante o teste.
-    /// `cargo test -p lincast-chat monitor_mic_real -- --ignored --nocapture`
+    /// `cargo test -p linchat monitor_mic_real -- --ignored --nocapture`
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore]
     async fn monitor_mic_real() {
@@ -3920,7 +4371,7 @@ mod tests {
         // `NA_ENVIADA=1`: mede a própria trilha que vai na chamada.
         let track = match enviada {
             Some(m) if std::env::var_os("NA_ENVIADA").is_some() => m,
-            _ => fabrica.create_device_audio_track("lincast-monitor-mic"),
+            _ => fabrica.create_device_audio_track("linchat-monitor-mic"),
         };
         let mut stream = libwebrtc::audio_stream::native::NativeAudioStream::new(track, 48000, 1);
         let (mut quadros, mut pico) = (0u32, 0f32);
@@ -3944,9 +4395,9 @@ mod tests {
     /// o `capture_frame` do som dos apps do outro, no mesmo `AudioSendStream`.
     /// `CENARIO=sequencial` (A transmite, depois B) e `CENARIO=colisao` (os
     /// dois juntos, com rollback) caíam; `antes`, `renegocia` e `rollback`
-    /// não. Por padrão usa a correção (`adiciona_audio_de_tela`); `ANTIGO=1`
+    /// não. Por padrão usa a correção (`adiciona_em_transceptor_novo`); `ANTIGO=1`
     /// usa o `add_track` de antes. `SEM_ADM=1` desliga a gravação do ADM.
-    /// `cargo test -p lincast-chat corrida_adm -- --ignored --nocapture`
+    /// `cargo test -p linchat corrida_adm -- --ignored --nocapture`
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore]
     async fn corrida_adm_com_som_de_apps() {
@@ -4005,7 +4456,7 @@ mod tests {
                 pc.add_track(MediaStreamTrack::Audio(t.clone()), &[id.to_string()])
                     .expect("apps (add_track)");
             } else {
-                adiciona_audio_de_tela(pc, t, &[id]).expect("apps (transceptor novo)");
+                adiciona_em_transceptor_novo(pc, t, &[id]).expect("apps (transceptor novo)");
             }
         };
         if cenario == "antes" {
@@ -4238,7 +4689,7 @@ mod tests {
     /// ADM da plataforma) e o ator para/troca/religa a gravação e troca a
     /// trilha do remetente. `SEM_AVULSO=1` pula a fábrica avulsa; `ANTIGO=1`
     /// procura o remetente por `sender.track()` (o crash: SIGSEGV 3 de 3).
-    /// `cargo test -p lincast-chat troca_mic_na_chamada -- --ignored --nocapture`
+    /// `cargo test -p linchat troca_mic_na_chamada -- --ignored --nocapture`
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore]
     async fn troca_mic_na_chamada() {
@@ -4341,7 +4792,7 @@ mod tests {
 
     /// Fps que o codificador entrega numa transmissão 1080p60 (par local, sem
     /// rede de verdade). `DEGRADA=resolucao|fps|equilibrado` troca a preferência.
-    /// `cargo test --release -p lincast-chat fps_da_transmissao -- --ignored --nocapture`
+    /// `cargo test --release -p linchat fps_da_transmissao -- --ignored --nocapture`
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore]
     async fn fps_da_transmissao() {
@@ -4508,11 +4959,480 @@ mod tests {
         b.close();
     }
 
+    /// One encoder serves every viewer (`vendor/webrtc-sys/src/shared_video_encoder.cpp`).
+    /// Each frame carries its number in eight big squares; whoever arrives late,
+    /// has a slow connection or stays after the first one left must read them
+    /// all in order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore]
+    async fn codificador_compartilhado() {
+        use iced::futures::StreamExt;
+        use libwebrtc::prelude::{I420Buffer, VideoBuffer, VideoFrame, VideoRotation};
+        use std::sync::{Arc, Mutex};
+        const W: u32 = 1280;
+        const H: u32 = 720;
+        #[derive(Default, Clone, Debug)]
+        struct Visto {
+            quadros: u32,
+            errados: u32,
+            para_tras: u32,
+            maior_pausa_ms: u128,
+        }
+        let fabrica = PeerConnectionFactory::default();
+        let fonte = libwebrtc::video_source::native::NativeVideoSource::new(
+            libwebrtc::video_source::VideoResolution {
+                width: W,
+                height: H,
+            },
+            true,
+        );
+        let trilha = fabrica.create_video_track("tela", fonte.clone());
+        let parar = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let p = parar.clone();
+        let gerador = std::thread::spawn(move || {
+            let mut q = VideoFrame {
+                rotation: VideoRotation::VideoRotation0,
+                timestamp_us: 0,
+                frame_metadata: None,
+                buffer: I420Buffer::new(W, H),
+            };
+            let inicio = std::time::Instant::now();
+            let mut n = 0u64;
+            while !p.load(std::sync::atomic::Ordering::Relaxed) {
+                let (y, u, v) = q.buffer.data_mut();
+                u.fill(128);
+                v.fill(128);
+                for (i, px) in y.iter_mut().enumerate() {
+                    let (x, l) = (i as u32 % W, i as u32 / W);
+                    let bit = n >> (x / (W / 8)) & 1 == 1;
+                    // Above, the number; in the middle its opposite; below, something moving.
+                    *px = match l / (H / 3) {
+                        0 => 40 + 160 * bit as u8,
+                        1 => 200 - 160 * bit as u8,
+                        _ => ((x as u64 + l as u64 + n * 8) / 4) as u8,
+                    };
+                }
+                q.timestamp_us = inicio.elapsed().as_micros() as i64;
+                fonte.capture_frame(&q);
+                n += 1;
+                let alvo = inicio + Duration::from_micros(n * 33_333);
+                std::thread::sleep(alvo.saturating_duration_since(std::time::Instant::now()));
+            }
+        });
+        let entra = |teto: u64| {
+            let (fabrica, trilha) = (fabrica.clone(), trilha.clone());
+            async move {
+                let cria = || {
+                    fabrica
+                        .create_peer_connection(RtcConfiguration::default())
+                        .expect("pc")
+                };
+                let (a, b) = (cria(), cria());
+                for (de, para) in [(&a, b.clone()), (&b, a.clone())] {
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                    de.on_ice_candidate(Some(Box::new(move |c| {
+                        let _ = tx.send(c);
+                    })));
+                    tokio::spawn(async move {
+                        while let Some(c) = rx.recv().await {
+                            let _ = para.add_ice_candidate(c).await;
+                        }
+                    });
+                }
+                let visto = Arc::new(Mutex::new(Visto::default()));
+                let (v, rt) = (visto.clone(), tokio::runtime::Handle::current());
+                b.on_track(Some(Box::new(move |t| {
+                    let MediaStreamTrack::Video(t) = t.track else {
+                        return;
+                    };
+                    let v = v.clone();
+                    rt.spawn(async move {
+                        let mut fluxo = NativeVideoStream::new(t);
+                        let (mut antes, mut quando) = (None, std::time::Instant::now());
+                        while let Some(q) = fluxo.next().await {
+                            let b = q.buffer.to_i420();
+                            let (y, _, _) = b.data();
+                            let (w, h) = (b.width(), b.height());
+                            let passo = b.strides().0;
+                            let le = |l: u32| {
+                                (0..8).fold(0u8, |n, i| {
+                                    let x = w / 8 * i + w / 16;
+                                    n | ((y[(l * passo + x) as usize] > 120) as u8) << i
+                                })
+                            };
+                            let (n, oposto) = (le(h / 6), le(h / 2));
+                            let mut v = v.lock().unwrap();
+                            v.quadros += 1;
+                            v.errados += (n != !oposto) as u32;
+                            if let Some(a) = antes {
+                                v.para_tras += (n.wrapping_sub(a) > 128) as u32;
+                                v.maior_pausa_ms =
+                                    v.maior_pausa_ms.max(quando.elapsed().as_millis());
+                            }
+                            (antes, quando) = (Some(n), std::time::Instant::now());
+                        }
+                    });
+                })));
+                let s = a
+                    .add_track(MediaStreamTrack::Video(trilha), &["tela".to_string()])
+                    .expect("tela");
+                negocia_teste(&a, &b).await;
+                let mut par = s.parameters();
+                for e in &mut par.encodings {
+                    e.max_bitrate = Some(teto);
+                    e.max_framerate = Some(60.0);
+                }
+                s.set_parameters(par).expect("parametros");
+                a.set_bitrate(BANDA_MINIMA_TELA.min(teto as i32), BANDA_INICIAL_TELA);
+                (a, b, visto)
+            }
+        };
+        let olha = |quem: &str, v: &Arc<Mutex<Visto>>, minimo: u32| {
+            let v = std::mem::take(&mut *v.lock().unwrap());
+            println!("{quem}: {v:?}");
+            assert!(v.quadros >= minimo, "{quem}: poucos quadros");
+            assert_eq!(v.errados, 0, "{quem}: imagem estragada");
+            assert_eq!(v.para_tras, 0, "{quem}: voltou no tempo");
+        };
+        let espera = |s| tokio::time::sleep(Duration::from_secs(s));
+        let primeiro = entra(4_000_000).await;
+        espera(4).await;
+        olha("primeiro, só ele", &primeiro.2, 60);
+        let segundo = entra(4_000_000).await;
+        espera(4).await;
+        olha("primeiro, com o segundo entrando", &primeiro.2, 100);
+        olha("segundo, chegou no meio", &segundo.2, 60);
+        let lento = entra(400_000).await;
+        espera(10).await;
+        olha("primeiro, com um lento junto", &primeiro.2, 270);
+        olha("segundo, com um lento junto", &segundo.2, 270);
+        olha("lento", &lento.2, 60);
+        primeiro.0.close();
+        primeiro.1.close();
+        espera(5).await;
+        olha("segundo, depois que o primeiro saiu", &segundo.2, 130);
+        olha("lento, depois que o primeiro saiu", &lento.2, 40);
+        segundo.0.close();
+        segundo.1.close();
+        espera(8).await;
+        olha("lento, sozinho", &lento.2, 60);
+        lento.0.close();
+        lento.1.close();
+        parar.store(true, std::sync::atomic::Ordering::Relaxed);
+        gerador.join().unwrap();
+    }
+
+    /// The second share of a call has to be measured by itself, not by the one
+    /// that ended (always 0, which lowered the resolution for no reason).
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real time, uses the network stack"]
+    async fn fps_of_the_second_share() {
+        use libwebrtc::prelude::{I420Buffer, VideoFrame, VideoRotation};
+        let fabrica = PeerConnectionFactory::default();
+        let cria = || {
+            fabrica
+                .create_peer_connection(RtcConfiguration::default())
+                .expect("pc")
+        };
+        let (a, b) = (cria(), cria());
+        for (de, para) in [(&a, b.clone()), (&b, a.clone())] {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            de.on_ice_candidate(Some(Box::new(move |c| {
+                let _ = tx.send(c);
+            })));
+            tokio::spawn(async move {
+                while let Some(c) = rx.recv().await {
+                    let _ = para.add_ice_candidate(c).await;
+                }
+            });
+        }
+        for volta in 1..=3 {
+            let fonte = libwebrtc::video_source::native::NativeVideoSource::new(
+                libwebrtc::video_source::VideoResolution {
+                    width: 320,
+                    height: 192,
+                },
+                true,
+            );
+            let trilha = fabrica.create_video_track("tela", fonte.clone());
+            let s = a
+                .add_track(MediaStreamTrack::Video(trilha), &["tela"])
+                .expect("trilha");
+            negocia_teste(&a, &b).await;
+            for n in 0..90 {
+                fonte.capture_frame(&VideoFrame {
+                    rotation: VideoRotation::VideoRotation0,
+                    timestamp_us: n * 33_333,
+                    frame_metadata: None,
+                    buffer: I420Buffer::new(320, 192),
+                });
+                tokio::time::sleep(Duration::from_millis(33)).await;
+            }
+            let fps = fps_enviado(std::slice::from_ref(&s)).await;
+            println!("volta {volta}: {fps:?}");
+            assert!(fps.is_some_and(|f| f > 15.0));
+            a.remove_track(s).expect("remove");
+            negocia_teste(&a, &b).await;
+        }
+        a.close();
+        b.close();
+    }
+
+    /// A call that can only go through the relay, once per way of reaching it.
+    /// `TURN=<username>:<credential> cargo test -p linchat only_by_relay -- --ignored --nocapture`
+    /// with `TURN_URLS="turn:host:3478?transport=udp turns:host:5349?transport=tcp"`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs a TURN server and a credential for it"]
+    async fn only_by_relay() {
+        use libwebrtc::peer_connection_factory::IceTransportsType;
+        use libwebrtc::prelude::{I420Buffer, VideoFrame, VideoRotation};
+        let cred = std::env::var("TURN").expect("TURN");
+        // The username itself has colons.
+        let (usuario, senha) = cred.rsplit_once(':').expect("TURN=username:credential");
+        let fabrica = PeerConnectionFactory::default();
+        for url in std::env::var("TURN_URLS").expect("TURN_URLS").split(' ') {
+            let cria = || {
+                let mut c = RtcConfiguration::default();
+                c.ice_transport_type = IceTransportsType::Relay;
+                c.ice_servers = vec![IceServer {
+                    urls: vec![url.to_string()],
+                    username: usuario.to_string(),
+                    password: senha.to_string(),
+                }];
+                fabrica.create_peer_connection(c).expect("pc")
+            };
+            let (a, b) = (cria(), cria());
+            for (de, para) in [(&a, b.clone()), (&b, a.clone())] {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                de.on_ice_candidate(Some(Box::new(move |c| {
+                    let _ = tx.send(c);
+                })));
+                tokio::spawn(async move {
+                    while let Some(c) = rx.recv().await {
+                        let _ = para.add_ice_candidate(c).await;
+                    }
+                });
+            }
+            let fonte = libwebrtc::video_source::native::NativeVideoSource::new(
+                libwebrtc::video_source::VideoResolution {
+                    width: 640,
+                    height: 368,
+                },
+                true,
+            );
+            let trilha = fabrica.create_video_track("tela", fonte.clone());
+            a.add_track(MediaStreamTrack::Video(trilha), &["tela"])
+                .expect("trilha");
+            let inicio = std::time::Instant::now();
+            negocia_teste(&a, &b).await;
+            let mut ligou = None;
+            for n in 0..300 {
+                fonte.capture_frame(&VideoFrame {
+                    rotation: VideoRotation::VideoRotation0,
+                    timestamp_us: n * 33_333,
+                    frame_metadata: None,
+                    buffer: I420Buffer::new(640, 368),
+                });
+                if ligou.is_none() && a.connection_state() == PeerConnectionState::Connected {
+                    ligou = Some(inicio.elapsed());
+                }
+                tokio::time::sleep(Duration::from_millis(33)).await;
+            }
+            let mut quadros = 0;
+            let mut rtt = 0.0;
+            for s in b.get_stats().await.unwrap_or_default() {
+                match s {
+                    libwebrtc::stats::RtcStats::InboundRtp(i) => {
+                        quadros = i.inbound.frames_decoded;
+                    }
+                    libwebrtc::stats::RtcStats::CandidatePair(c) if c.candidate_pair.nominated => {
+                        rtt = c.candidate_pair.current_round_trip_time;
+                    }
+                    _ => {}
+                }
+            }
+            println!("{url}: ligou em {ligou:?}, {quadros} quadros, rtt {rtt}");
+            a.close();
+            b.close();
+        }
+    }
+
+    /// Sends the same 60 fps source to `PARES` peers (default 3), like a group
+    /// call. `ALTURA` picks the size (1080 or 1016) and `CARGA` adds that many
+    /// busy threads (a game). Prints fps sent, CPU used and the worst delay of a
+    /// 10 ms timer: when that one grows, voice and UI are starved too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore]
+    async fn tela_para_varios_pares() {
+        use libwebrtc::prelude::{I420Buffer, VideoFrame, VideoRotation};
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let num = |n: &str, p: u32| {
+            std::env::var(n)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(p)
+        };
+        let (pares, h, carga) = (num("PARES", 3), num("ALTURA", 1080), num("CARGA", 0));
+        let w = if h >= 1080 { 1920 } else { 1888 };
+        let fabrica = PeerConnectionFactory::default();
+        let fonte = libwebrtc::video_source::native::NativeVideoSource::new(
+            libwebrtc::video_source::VideoResolution {
+                width: w,
+                height: h,
+            },
+            true,
+        );
+        let trilha = fabrica.create_video_track("tela", fonte.clone());
+        let perfil = captura_tela::PerfilTela {
+            resolucao: captura_tela::ResolucaoTela::Original,
+            fps: num("FPS", 60),
+            fonte_altura: h,
+        };
+        let mut conexoes = Vec::new();
+        for _ in 0..pares {
+            let a = fabrica
+                .create_peer_connection(RtcConfiguration::default())
+                .expect("pc a");
+            let b = fabrica
+                .create_peer_connection(RtcConfiguration::default())
+                .expect("pc b");
+            for (de, para) in [(&a, b.clone()), (&b, a.clone())] {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                de.on_ice_candidate(Some(Box::new(move |c| {
+                    let _ = tx.send(c);
+                })));
+                tokio::spawn(async move {
+                    while let Some(c) = rx.recv().await {
+                        let _ = para.add_ice_candidate(c).await;
+                    }
+                });
+            }
+            let s = a
+                .add_track(
+                    MediaStreamTrack::Video(trilha.clone()),
+                    &["tela".to_string()],
+                )
+                .expect("tela");
+            if let Ok(cod) = std::env::var("COD") {
+                let caps = fabrica.get_rtp_sender_capabilities(libwebrtc::MediaType::Video);
+                let so: Vec<_> = caps
+                    .codecs
+                    .into_iter()
+                    .filter(|c| c.mime_type.ends_with(&cod))
+                    .collect();
+                println!("{cod}: {} formatos", so.len());
+                for t in a.transceivers() {
+                    t.set_codec_preferences(so.clone()).expect("codec");
+                }
+            }
+            negocia_teste(&a, &b).await;
+            configura_remetente_tela(&s, perfil, 0, 0);
+            if std::env::var_os("SEM_PISO").is_none() {
+                a.set_bitrate(BANDA_MINIMA_TELA, BANDA_INICIAL_TELA);
+            }
+            conexoes.push((a, b));
+        }
+        let parar = std::sync::Arc::new(AtomicBool::new(false));
+        let mut fios = Vec::new();
+        for _ in 0..carga {
+            let p = parar.clone();
+            fios.push(std::thread::spawn(move || {
+                while !p.load(Ordering::Relaxed) {
+                    std::hint::spin_loop();
+                }
+            }));
+        }
+        let atraso = std::sync::Arc::new(AtomicU64::new(0));
+        let (p, at) = (parar.clone(), atraso.clone());
+        fios.push(std::thread::spawn(move || {
+            while !p.load(Ordering::Relaxed) {
+                let t = std::time::Instant::now();
+                std::thread::sleep(Duration::from_millis(10));
+                at.fetch_max(t.elapsed().as_millis() as u64 - 10, Ordering::Relaxed);
+            }
+        }));
+        let p = parar.clone();
+        fios.push(std::thread::spawn(move || {
+            let mut q = VideoFrame {
+                rotation: VideoRotation::VideoRotation0,
+                timestamp_us: 0,
+                frame_metadata: None,
+                buffer: I420Buffer::new(w, h),
+            };
+            let inicio = std::time::Instant::now();
+            let mut n = 0u64;
+            while !p.load(Ordering::Relaxed) {
+                let (y, _, _) = q.buffer.data_mut();
+                for (l, linha) in y.chunks_exact_mut(w as usize).enumerate() {
+                    for (x, px) in linha.iter_mut().enumerate() {
+                        *px = ((x as u64 + l as u64 + n * 8) / 4) as u8;
+                    }
+                }
+                q.timestamp_us = inicio.elapsed().as_micros() as i64;
+                fonte.capture_frame(&q);
+                n += 1;
+                let alvo = inicio + Duration::from_micros(n * 16_667);
+                if let Some(e) = alvo.checked_duration_since(std::time::Instant::now()) {
+                    std::thread::sleep(e);
+                }
+            }
+        }));
+        let cpu = || {
+            let s = std::fs::read_to_string("/proc/self/stat").unwrap();
+            let c: Vec<&str> = s.rsplit(") ").next().unwrap().split(' ').collect();
+            c[11].parse::<f64>().unwrap() + c[12].parse::<f64>().unwrap()
+        };
+        let (mut cpu0, mut t0) = (cpu(), std::time::Instant::now());
+        for _ in 0..num("SEGUNDOS", 20) / 5 {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let mut fps = Vec::new();
+            for (a, _) in &conexoes {
+                let est = a.get_stats().await.unwrap_or_default();
+                let pares_ice = est
+                    .iter()
+                    .filter(|e| matches!(e, libwebrtc::stats::RtcStats::CandidatePair(_)))
+                    .count();
+                fps.push(format!("{pares_ice} pares ICE"));
+                for st in est {
+                    if let libwebrtc::stats::RtcStats::OutboundRtp(o) = st
+                        && o.stream.kind == "video"
+                    {
+                        fps.push(format!(
+                            "{}x{}@{:.0} ({:.0} ms, {:.0} kbps)",
+                            o.outbound.frame_width,
+                            o.outbound.frame_height,
+                            o.outbound.frames_per_second,
+                            o.outbound.total_encode_time * 1000.0
+                                / o.outbound.frames_encoded.max(1) as f64,
+                            o.outbound.target_bitrate / 1000.0,
+                        ));
+                    }
+                }
+            }
+            let c = cpu();
+            println!(
+                "CPU {:.1} núcleos | atraso máx {} ms | {}",
+                (c - cpu0) / 100.0 / t0.elapsed().as_secs_f64() - f64::from(carga),
+                atraso.swap(0, Ordering::Relaxed),
+                fps.join(" | ")
+            );
+            (cpu0, t0) = (c, std::time::Instant::now());
+        }
+        parar.store(true, Ordering::Relaxed);
+        for f in fios {
+            let _ = f.join();
+        }
+        for (a, b) in conexoes {
+            a.close();
+            b.close();
+        }
+    }
+
     /// Playout gain of a received track (`RtcAudioTrack::set_volume`, patched
     /// into `vendor/`): A sends a 440 Hz tone, B plays it, and the RMS recorded
     /// from the playout sink must follow the gain. Run with a null sink:
-    /// `pactl load-module module-null-sink sink_name=lincast_teste`, then
-    /// `PULSE_SINK=lincast_teste cargo test -p lincast-chat volume_de_quem_recebe -- --ignored --nocapture`
+    /// `pactl load-module module-null-sink sink_name=linchat_teste`, then
+    /// `PULSE_SINK=linchat_teste cargo test -p linchat volume_de_quem_recebe -- --ignored --nocapture`
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore]
     async fn volume_de_quem_recebe() {
@@ -4592,7 +5512,15 @@ mod tests {
             recebida.set_volume(ganho);
             tokio::time::sleep(Duration::from_millis(600)).await;
             let saida = std::process::Command::new("timeout")
-                .args(["2", "pw-record", "--target", &sink, "--rate", "48000"])
+                .args([
+                    "2",
+                    "pw-record",
+                    "--raw",
+                    "--target",
+                    &sink,
+                    "--rate",
+                    "48000",
+                ])
                 .args(["--channels", "1", "--format", "s16"])
                 .args(["-P", "{ stream.capture.sink=true }", "-"])
                 .output()
@@ -4620,7 +5548,7 @@ mod tests {
     /// Preview -> "turn camera on" with a real camera (2026-10-21): the preview
     /// thread still held the device and `captura_camera::inicia` failed with
     /// EBUSY. `SEM_ESPERA=1` skips the join (the old behaviour).
-    /// `cargo test -p lincast-chat previa_depois_camera -- --ignored --nocapture`
+    /// `cargo test -p linchat previa_depois_camera -- --ignored --nocapture`
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore]
     async fn previa_depois_camera() {
@@ -4640,9 +5568,314 @@ mod tests {
         if std::env::var_os("SEM_ESPERA").is_none() {
             fio.join().unwrap();
         }
-        let r = captura_camera::inicia(0, 640, 480, None);
+        let r = captura_camera::inicia(0, None);
         println!("câmera: {}", if r.is_ok() { "ok" } else { "falhou" });
         let c = r.expect("câmera não abriu");
         c.para();
+    }
+
+    /// Starts the real actor as `TOKEN_A` in `CONVERSA` on `SERVIDOR`, puts it
+    /// in the call and returns its id, the command channel and its events.
+    async fn ator_na_chamada_teste() -> (
+        String,
+        Servidor,
+        String,
+        mpsc::UnboundedSender<Comando>,
+        mpsc::UnboundedReceiver<Evento>,
+    ) {
+        use futures_util::StreamExt as _;
+        let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("falta {k}"));
+        let servidor = Servidor {
+            base: env("SERVIDOR"),
+        };
+        let conversa = env("CONVERSA");
+        let (saida, mut eventos) = iced::futures::channel::mpsc::channel(64);
+        tokio::spawn(roda(
+            Entrada {
+                servidor: servidor.clone(),
+                token: env("TOKEN_A"),
+                sala: conversa.clone(),
+                nome: "A".into(),
+                usuario: None,
+            },
+            saida,
+        ));
+        // Drains the UI channel (the actor blocks on a full one) and waits
+        // for A to be in the call.
+        let (tx_ev, mut rx_ev) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(e) = eventos.next().await {
+                let _ = tx_ev.send(e);
+            }
+        });
+        let mut id_a = String::new();
+        let mut ui = None;
+        let ate = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < ate {
+            match tokio::time::timeout(Duration::from_secs(1), rx_ev.recv()).await {
+                Ok(Some(Evento::Pronta(tx))) => ui = Some(tx),
+                Ok(Some(Evento::Entrou { meu_id })) => {
+                    id_a = meu_id;
+                    ui.as_ref().unwrap().send(Comando::EntrarNaChamada).unwrap();
+                }
+                Ok(Some(Evento::MeuEstado {
+                    na_chamada: true, ..
+                })) => break,
+                Ok(Some(Evento::Aviso(a))) => println!("aviso: {a}"),
+                _ => {}
+            }
+        }
+        assert!(!id_a.is_empty(), "A não entrou na conversa");
+        println!("A = {id_a}, na chamada");
+        (id_a, servidor, conversa, ui.unwrap(), rx_ev)
+    }
+
+    /// Someone who reconnects mid-call joins with `espectador:false`, so the
+    /// people already in the call see a `peer-joined` instead of a
+    /// `mode-state`. One side must still offer, by the same id comparison.
+    /// Runs the real actor (A, in the call) against a local server; a raw
+    /// WebSocket plays B reconnecting with an id lower than A's, so A must
+    /// offer. Needs `SERVIDOR`, `TOKEN_A`, `TOKEN_B`, `CONVERSA` and the ADM
+    /// (use `PULSE_SOURCE=@DEFAULT_MONITOR@` to keep the real mic closed).
+    /// `cargo test -p linchat reconexao_alguem_oferece -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore]
+    async fn reconexao_alguem_oferece() {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("falta {k}"));
+        let (id_a, servidor, conversa, _ui, mut rx_ev) = ator_na_chamada_teste().await;
+        tokio::spawn(async move { while rx_ev.recv().await.is_some() {} });
+
+        for tentativa in 1..=40 {
+            let mut pedido = servidor.url_ws().into_client_request().unwrap();
+            pedido.headers_mut().insert(
+                "Cookie",
+                format!("session={}", env("TOKEN_B")).parse().unwrap(),
+            );
+            let (mut ws, _) = tokio_tungstenite::connect_async(pedido).await.unwrap();
+            ws.send(Message::Text(
+                json!({ "type": "join", "conversa": conversa, "espectador": false })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let mut id_b = String::new();
+            let mut oferta = false;
+            let ate = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < ate {
+                let Ok(Some(Ok(Message::Text(t)))) =
+                    tokio::time::timeout(Duration::from_millis(500), ws.next()).await
+                else {
+                    continue;
+                };
+                let v: Value = serde_json::from_str(&t).unwrap_or_default();
+                match v["type"].as_str() {
+                    Some("room-info") => {
+                        id_b = v["id"].as_str().unwrap_or("").to_string();
+                        if id_b.as_str() > id_a.as_str() {
+                            break; // B would offer itself: not the case under test.
+                        }
+                    }
+                    Some("offer") if v["from"] == id_a.as_str() => {
+                        oferta = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let _ = ws.close(None).await;
+            if id_b.as_str() > id_a.as_str() {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                continue;
+            }
+            println!("tentativa {tentativa}: B = {id_b} < A; oferta de A: {oferta}");
+            assert!(oferta, "ninguém ofereceu depois da reconexão");
+            return;
+        }
+        panic!("nenhum id de B menor que o de A em 40 tentativas");
+    }
+
+    /// Someone else's screen that this person did not click to watch shows a
+    /// grey tile: the actor must not convert every frame of it. A raw peer B
+    /// sends a 30 fps screen track to the real actor A; counts the screen
+    /// frames A hands to the interface, unwatched and then watched. Same env
+    /// as `reconexao_alguem_oferece`.
+    /// `cargo test -p linchat tela_nao_assistida -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore]
+    async fn tela_nao_assistida_nao_converte() {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use libwebrtc::prelude::{I420Buffer, VideoFrame, VideoRotation};
+        let (id_a, servidor, conversa, ui, mut rx_ev) = ator_na_chamada_teste().await;
+
+        // B: WebSocket + its own peer connection with a screen track.
+        let mut pedido = servidor.url_ws().into_client_request().unwrap();
+        pedido.headers_mut().insert(
+            "Cookie",
+            format!(
+                "session={}",
+                std::env::var("TOKEN_B").expect("falta TOKEN_B")
+            )
+            .parse()
+            .unwrap(),
+        );
+        let (ws, _) = tokio_tungstenite::connect_async(pedido).await.unwrap();
+        let (mut ws_tx, mut ws_rx) = ws.split();
+        let (tx_b, mut rx_b) = mpsc::unbounded_channel::<Value>();
+        tokio::spawn(async move {
+            while let Some(v) = rx_b.recv().await {
+                if ws_tx
+                    .send(Message::Text(v.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let fluxo = "lincast-tela-teste";
+        tx_b.send(json!({ "type": "join", "conversa": conversa, "espectador": false }))
+            .unwrap();
+        let mut id_b = String::new();
+        while id_b.is_empty() {
+            if let Some(Ok(Message::Text(t))) = ws_rx.next().await {
+                let v: Value = serde_json::from_str(&t).unwrap_or_default();
+                if v["type"] == "room-info" {
+                    id_b = v["id"].as_str().unwrap().to_string();
+                }
+            }
+        }
+        println!("B = {id_b}");
+        tx_b.send(json!({ "type": "screen-state", "streamId": fluxo, "active": true }))
+            .unwrap();
+
+        let fabrica = PeerConnectionFactory::default();
+        let pc = fabrica
+            .create_peer_connection(RtcConfiguration::default())
+            .unwrap();
+        let fonte = libwebrtc::video_source::native::NativeVideoSource::new(
+            libwebrtc::video_source::VideoResolution {
+                width: 640,
+                height: 360,
+            },
+            true,
+        );
+        pc.add_track(
+            MediaStreamTrack::Video(fabrica.create_video_track("tela-teste", fonte.clone())),
+            &[fluxo],
+        )
+        .unwrap();
+        let parar = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let parar = parar.clone();
+            std::thread::spawn(move || {
+                let mut q = VideoFrame {
+                    rotation: VideoRotation::VideoRotation0,
+                    timestamp_us: 0,
+                    frame_metadata: None,
+                    buffer: I420Buffer::new(640, 360),
+                };
+                let inicio = std::time::Instant::now();
+                while !parar.load(std::sync::atomic::Ordering::Relaxed) {
+                    q.timestamp_us = inicio.elapsed().as_micros() as i64;
+                    fonte.capture_frame(&q);
+                    std::thread::sleep(Duration::from_millis(33));
+                }
+            });
+        }
+        {
+            let (tx, de) = (tx_b.clone(), id_a.clone());
+            pc.on_ice_candidate(Some(Box::new(move |c| {
+                let _ = tx.send(json!({ "type": "ice-candidate", "to": de, "candidate": {
+                    "candidate": c.candidate(), "sdpMid": c.sdp_mid(),
+                    "sdpMLineIndex": c.sdp_mline_index() } }));
+            })));
+        }
+        if id_b > id_a {
+            let o = pc.create_offer(opcoes_de_oferta_teste()).await.unwrap();
+            pc.set_local_description(o.clone()).await.unwrap();
+            tx_b.send(json!({ "type": "offer", "to": id_a,
+                "sdp": { "type": "offer", "sdp": o.to_string() } }))
+                .unwrap();
+        }
+        // B's signaling: answer A's offer, take A's answer and candidates.
+        {
+            let (pc, tx, de) = (pc.clone(), tx_b.clone(), id_a.clone());
+            tokio::spawn(async move {
+                while let Some(Ok(Message::Text(t))) = ws_rx.next().await {
+                    let v: Value = serde_json::from_str(&t).unwrap_or_default();
+                    match v["type"].as_str() {
+                        Some(tipo @ ("offer" | "answer")) => {
+                            let sdp = v["sdp"]["sdp"].as_str().unwrap();
+                            let tipo_sdp = if tipo == "offer" {
+                                SdpType::Offer
+                            } else {
+                                SdpType::Answer
+                            };
+                            let d = SessionDescription::parse(sdp, tipo_sdp).unwrap();
+                            pc.set_remote_description(d).await.unwrap();
+                            if tipo == "offer" {
+                                let r = pc.create_answer(AnswerOptions::default()).await.unwrap();
+                                pc.set_local_description(r.clone()).await.unwrap();
+                                let _ = tx.send(json!({ "type": "answer", "to": de,
+                                    "sdp": { "type": "answer", "sdp": r.to_string() } }));
+                            }
+                        }
+                        Some("ice-candidate") => {
+                            let c = &v["candidate"];
+                            if let Ok(c) = IceCandidate::parse(
+                                c["sdpMid"].as_str().unwrap_or("0"),
+                                c["sdpMLineIndex"].as_i64().unwrap_or(0) as i32,
+                                c["candidate"].as_str().unwrap_or(""),
+                            ) {
+                                let _ = pc.add_ice_candidate(c).await;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+
+        // Screen frames from B reaching the interface during `segundos`.
+        async fn conta(rx: &mut mpsc::UnboundedReceiver<Evento>, dono: &str, segundos: u64) -> u32 {
+            let ate = tokio::time::Instant::now() + Duration::from_secs(segundos);
+            let mut n = 0;
+            while let Ok(Some(e)) = tokio::time::timeout_at(ate, rx.recv()).await {
+                if let Evento::Quadro(q) = e
+                    && q.de_tela
+                    && q.dono == dono
+                {
+                    n += 1;
+                }
+            }
+            n
+        }
+        // Wait for the first frame (connection up), then measure.
+        let ate = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            match tokio::time::timeout_at(ate, rx_ev.recv()).await {
+                Ok(Some(Evento::Quadro(q))) if q.de_tela && q.dono == id_b => break,
+                Ok(Some(_)) => {}
+                _ => panic!("nenhum quadro de tela de B chegou"),
+            }
+        }
+        let sem_assistir = conta(&mut rx_ev, &id_b, 4).await;
+        ui.send(Comando::Assistindo(id_b.clone(), true)).unwrap();
+        let assistindo = conta(&mut rx_ev, &id_b, 4).await;
+        ui.send(Comando::Assistindo(id_b.clone(), false)).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let depois = conta(&mut rx_ev, &id_b, 4).await;
+        parar.store(true, std::sync::atomic::Ordering::Relaxed);
+        println!(
+            "quadros de tela em 4 s: sem assistir {sem_assistir}, assistindo {assistindo}, parou de assistir {depois}"
+        );
+        assert!(sem_assistir <= 6, "converteu tela que ninguém assiste");
+        assert!(
+            assistindo >= 60,
+            "assistindo deveria passar todos os quadros"
+        );
+        assert!(depois <= 6, "parar de assistir não parou a conversão");
     }
 }

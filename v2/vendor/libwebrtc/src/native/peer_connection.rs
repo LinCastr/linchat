@@ -364,6 +364,10 @@ impl PeerConnection {
         self.sys_handle.restart_ice();
     }
 
+    pub fn set_bitrate(&self, min_bps: i32, current_bps: i32) {
+        self.sys_handle.set_bitrate(min_bps, current_bps);
+    }
+
     pub fn close(&self) {
         self.sys_handle.close();
     }

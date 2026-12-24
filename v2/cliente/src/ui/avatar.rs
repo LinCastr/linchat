@@ -140,9 +140,28 @@ pub fn avatar_com<'a>(
     let Some(st) = status else {
         return base;
     };
-    let d = (tamanho * 0.36).clamp(8.0, 16.0);
-    let aro = 3.0_f32.min(d / 3.0);
-    let bolinha = container(ui::status::bolinha_status(st, d - aro * 2.0))
+    let d = if tamanho > 60.0 {
+        tamanho * 0.28
+    } else {
+        (tamanho * 0.36).clamp(8.0, 16.0)
+    };
+    let aro = (d / 6.0).max(3.0).min(d / 3.0);
+    // On big pictures the corner of the square is far from the circle's edge.
+    let recuo = if tamanho > 60.0 { tamanho * 0.02 } else { 0.0 };
+    let miolo: Element<'a, Msg> = if st == "digitando" {
+        let verde = tema::cores().sucesso;
+        container(ui::fluido::pontinhos(d * 0.3, Color::WHITE))
+            .padding([d * 0.17, d * 0.22])
+            .style(move |_| container::Style {
+                background: Some(Background::Color(verde)),
+                border: iced::border::rounded(d),
+                ..Default::default()
+            })
+            .into()
+    } else {
+        ui::status::bolinha_status(st, d - aro * 2.0)
+    };
+    let bolinha = container(miolo)
         .padding(aro)
         .style(move |_| container::Style {
             background: Some(Background::Color(fundo_do_aro)),
@@ -155,6 +174,7 @@ pub fn avatar_com<'a>(
     stack![
         base,
         container(bolinha)
+            .padding(recuo)
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::End)

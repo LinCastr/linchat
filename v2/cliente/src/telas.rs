@@ -5,10 +5,10 @@ use iced::widget::column;
 
 /// `Err` com o motivo quando não deu pra perguntar ao PipeWire — que é
 /// diferente de "ninguém tocando", e dizer a segunda coisa no lugar da
-/// primeira esconde o defeito (aconteceu com um concord-audio desatualizado).
+/// primeira esconde o defeito (aconteceu com um linchat-audio desatualizado).
 pub(crate) fn lista_apps_tocando() -> Result<Vec<AppTocando>, String> {
-    let bin = crate::portal_tela::acha_concord_audio()
-        .ok_or("o concord-audio não foi achado: reinstale o app")?;
+    let bin = crate::portal_tela::acha_linchat_audio()
+        .ok_or("o linchat-audio não foi achado: reinstale o app")?;
     let saida = std::process::Command::new(&bin)
         .args(["listar", "--json"])
         .output()
@@ -16,29 +16,43 @@ pub(crate) fn lista_apps_tocando() -> Result<Vec<AppTocando>, String> {
     if !saida.status.success() {
         let erro = String::from_utf8_lossy(&saida.stderr);
         return Err(format!(
-            "o concord-audio falhou: {}",
+            "o linchat-audio falhou: {}",
             erro.lines()
                 .find(|l| !l.trim().is_empty())
                 .unwrap_or("sem detalhe")
         ));
     }
+    let instalados = crate::apps_instalados::Instalados::carrega();
     Ok(String::from_utf8_lossy(&saida.stdout)
         .lines()
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .map(|v| AppTocando {
-            nome: v["nome"].as_str().unwrap_or("").into(),
-            binario: v["binario"].as_str().unwrap_or("").into(),
-            midia: v["midia"].as_str().unwrap_or("").into(),
+        .map(|v| {
+            let (nome, binario) = (&v["nome"], &v["binario"]);
+            let (nome, binario) = (nome.as_str().unwrap_or(""), binario.as_str().unwrap_or(""));
+            let pid = v["pid"].as_u64().unwrap_or(0) as u32;
+            let programa = instalados.identifica(nome, binario, pid);
+            AppTocando {
+                nome: nome.into(),
+                binario: binario.into(),
+                titulo: programa.nome,
+                icone: programa.icone,
+                midia: v["midia"].as_str().unwrap_or("").into(),
+                discord: v["discord"].as_bool().unwrap_or(false),
+            }
         })
         // O próprio app nunca aparece: escolher ele é justamente o erro
         // que faz a voz da sala voltar na transmissão.
-        .filter(|a| !a.binario.starts_with("concord") && !a.binario.starts_with("lincast"))
+        .filter(|a| {
+            !["linchat", "lincast", "concord"]
+                .iter()
+                .any(|n| a.binario.starts_with(n) || a.nome == "linchat-som")
+        })
         // Um app com dois fluxos de som (abas do navegador, por exemplo)
         // aparece uma vez só: a captura é por nome e pega todos eles.
         .fold(Vec::<AppTocando>::new(), |mut lista, a| {
             if !lista
                 .iter()
-                .any(|x| x.nome == a.nome && x.binario == a.binario)
+                .any(|x| x.nome == a.nome && x.binario == a.binario && x.discord == a.discord)
             {
                 lista.push(a);
             }
@@ -48,90 +62,143 @@ pub(crate) fn lista_apps_tocando() -> Result<Vec<AppTocando>, String> {
 
 // --- telas de fora da sala --------------------------------------------------
 
-pub(crate) fn tela_login<'a>(l: &'a Login, srv: &'a Servidor) -> Element<'a, Msg> {
-    let mut col = column![
-        image(image::Handle::from_bytes(
-            include_bytes!("../assets/logo-96.png").as_slice()
-        ))
-        .width(56)
-        .height(56),
-        space().height(4),
-        text("Lincast Chat").size(24).font(negrito()),
-    ]
-    .spacing(6)
-    .width(320);
+fn logo<'a>(lado: f32) -> Element<'a, Msg> {
+    image(image::Handle::from_bytes(
+        include_bytes!("../assets/icone-256.png").as_slice(),
+    ))
+    .width(lado)
+    .height(lado)
+    .into()
+}
 
-    let titulo = if l.criando { "Criar conta" } else { "Entrar" };
+/// While the session is checked, before the first screen.
+pub(crate) const CAMPO_USUARIO: &str = "login-usuario";
+
+pub(crate) fn tela_abrindo<'a>(sem_conexao: bool) -> Element<'a, Msg> {
+    let aviso = if sem_conexao {
+        "Sem conexão com o servidor. Tentando de novo…"
+    } else {
+        "Abrindo…"
+    };
+    ui::aurora::sobre(
+        column![logo(72.0), text(aviso).size(14).style(fraco)]
+            .spacing(16)
+            .align_x(Alignment::Center),
+    )
+}
+
+pub(crate) fn tela_login<'a>(l: &'a Login, srv: &'a Servidor) -> Element<'a, Msg> {
+    let c = tema::cores();
+    let (titulo, sub, acao) = if l.criando {
+        ("Criar uma conta", "Leva menos de um minuto.", "Continuar")
+    } else {
+        (
+            "Boas-vindas de volta!",
+            "Que bom ver você de novo.",
+            "Entrar",
+        )
+    };
     let pode = !l.enviando
         && !l.usuario.trim().is_empty()
         && l.senha.len() >= if l.criando { 8 } else { 1 };
+    let campo = |rotulo: &'static str, dica: &'static str, valor: &'a str, secreto: bool| {
+        column![
+            text(rotulo).size(14).font(negrito()),
+            text_input(dica, valor)
+                .id(if secreto {
+                    "login-senha"
+                } else {
+                    CAMPO_USUARIO
+                })
+                .secure(secreto)
+                .on_input(if secreto { Msg::Senha } else { Msg::Usuario })
+                .on_submit(Msg::Entrar)
+                .padding([11, 12])
+                .size(15)
+                .style(tema::campo),
+        ]
+        .spacing(8)
+    };
 
-    col = col.push(text(titulo).size(15).style(fraco));
-    col = col.push(space().height(8));
-    col = col.push(rotulo("Nome de usuário"));
-    col = col.push(
-        text_input("", &l.usuario)
-            .on_input(Msg::Usuario)
-            .on_submit(Msg::Entrar)
-            .padding(10)
-            .size(14)
-            .style(tema::campo),
-    );
-    col = col.push(rotulo(if l.criando {
-        "Senha (8 caracteres ou mais)"
-    } else {
-        "Senha"
-    }));
-    col = col.push(
-        text_input("", &l.senha)
-            .secure(true)
-            .on_input(Msg::Senha)
-            .on_submit(Msg::Entrar)
-            .padding(10)
-            .size(14)
-            .style(tema::campo),
-    );
-    col = col.push(space().height(4));
-    col = col.push(
-        button(center(text(if l.enviando { "Aguarde…" } else { titulo }).size(14)).height(20))
-            .width(Length::Fill)
-            .padding(9)
-            .style(tema::botao_primario)
-            .on_press_maybe(pode.then_some(Msg::Entrar)),
-    );
-    col = col.push(
-        button(
-            text(if l.criando {
-                "Já tenho conta"
-            } else {
-                "Criar uma conta"
-            })
-            .size(13),
-        )
-        .padding([4, 0])
-        .style(|t, s| {
-            let mut e = tema::item_de_lista(t, s);
-            e.background = None;
-            e.text_color = tema::cores().texto_fraco;
-            e
-        })
-        .on_press(Msg::AlternaCriar),
-    );
-    if let Some(e) = &l.erro {
-        col = col.push(aviso(e.clone(), None));
-    }
-    let host = srv
-        .base
-        .split("://")
-        .nth(1)
-        .unwrap_or(&srv.base)
-        .to_string();
-    let rodape = text(format!("Servidor: {host}")).size(12).style(fraco);
-    container(column![center(col), container(rodape).padding(14)])
+    let mut col = column![
+        column![
+            logo(64.0),
+            space().height(6),
+            text(titulo).size(24).font(negrito()),
+            text(sub).size(15).style(fraco),
+        ]
+        .spacing(4)
         .width(Length::Fill)
-        .height(Length::Fill)
-        .style(tema::painel_principal)
-        .into()
+        .align_x(Alignment::Center),
+        campo("Nome de usuário", "", &l.usuario, false),
+        campo(
+            "Senha",
+            if l.criando {
+                "8 caracteres ou mais"
+            } else {
+                ""
+            },
+            &l.senha,
+            true
+        ),
+    ]
+    .spacing(20);
+    if let Some(e) = &l.erro {
+        col = col.push(text(e.as_str()).size(14).style(crate::texto_perigo));
+    }
+    let entrar = button(
+        container(
+            text(if l.enviando { "Aguarde…" } else { acao })
+                .size(15)
+                .font(negrito()),
+        )
+        .center_x(Length::Fill),
+    )
+    .width(Length::Fill)
+    .padding([11, 12])
+    .style(tema::botao_primario)
+    .on_press_maybe(pode.then_some(Msg::Entrar));
+    let trocar = row![
+        text(if l.criando {
+            "Já tem uma conta?"
+        } else {
+            "Ainda não tem conta?"
+        })
+        .size(14)
+        .style(fraco),
+        button(
+            text(if l.criando { "Entrar" } else { "Criar uma" })
+                .size(14)
+                .color(tema::cor_link())
+        )
+        .padding(0)
+        .style(tema::botao_link)
+        .on_press(Msg::AlternaCriar),
+    ]
+    .spacing(6);
+    col = col.push(column![entrar, trocar].spacing(12));
+
+    let cartao = container(col)
+        .width(420)
+        .padding(32)
+        .style(move |_| container::Style {
+            background: Some(iced::Background::Color(c.elevado)),
+            text_color: Some(c.texto),
+            border: iced::border::rounded(16),
+            shadow: tema::sombra(),
+            ..Default::default()
+        });
+    let host = srv.base.split("://").nth(1).unwrap_or(&srv.base);
+    iced::widget::stack![
+        ui::aurora::sobre(cartao),
+        container(text(host).size(12).style(fraco))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::End)
+            .padding(16),
+    ]
+    .into()
 }
 
 /// Nome que a conversa mostra: o do grupo, ou o da outra pessoa na direta.
@@ -150,33 +217,24 @@ pub(crate) fn nome_da_conversa(c: &avisos::Conversa, meu_usuario: Option<&str>) 
         .unwrap_or_else(|| "Conversa".into())
 }
 
-/// Tela de fora de qualquer conversa: a coluna da esquerda e, ao lado, os
-/// amigos ou um convite para escolher uma conversa.
-pub(crate) fn tela_salas<'a>(s: &'a Salas, coluna: Element<'a, Msg>) -> Element<'a, Msg> {
-    let central: Element<'a, Msg> = match s.aba {
-        AbaSalas::Amigos => {
-            ui::amigos::painel_amigos(s.amigos.as_ref(), &s.estado_amigos, s.carregando_amigos)
-        }
-        AbaSalas::Salas => {
-            let mut c =
-                column![
-                text("Escolha uma conversa").size(18).font(negrito()),
-                text("Abra uma conversa na coluna da esquerda, ou comece uma nova pela aba Amigos.")
-                    .size(13)
-                    .style(fraco),
-            ]
-                .spacing(8)
-                .align_x(Alignment::Center);
-            if let Some(r) = &s.recusa {
-                c = c.push(aviso(r.clone(), None));
-            }
-            container(center(c))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(tema::painel_principal)
-                .into()
-        }
-    };
+/// Tela de fora de qualquer conversa: a coluna da esquerda e os amigos.
+pub(crate) fn tela_salas<'a>(
+    s: &'a Salas,
+    coluna: Element<'a, Msg>,
+    largura_janela: f32,
+) -> Element<'a, Msg> {
+    let recusa = (s.recusa.as_ref())
+        .map(|r| container(aviso(r.clone(), Some(Msg::FechaAviso))).padding([10, 16]));
+    let amigos = ui::amigos::painel_amigos(
+        s.amigos.as_ref(),
+        &s.estado_amigos,
+        s.carregando_amigos,
+        largura_janela,
+    );
+    let central = container(Column::new().extend(recusa.map(Into::into)).push(amigos))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(tema::painel_principal);
     row![coluna, linha_vertical(), central].into()
 }
 
@@ -203,12 +261,16 @@ pub(crate) fn destaque(_: &iced::Theme) -> text::Style {
 
 pub(crate) fn texto_perigo(_: &iced::Theme) -> text::Style {
     text::Style {
-        color: Some(tema::cores().perigo),
+        color: Some(tema::cores().perigo_texto()),
     }
 }
 
 pub(crate) fn rotulo(t: &str) -> Element<'_, Msg> {
-    text(t).size(12).style(fraco).into()
+    text(t)
+        .size(14)
+        .font(negrito())
+        .color(tema::texto_forte())
+        .into()
 }
 
 pub(crate) fn linha_horizontal<'a>() -> Element<'a, Msg> {
@@ -255,7 +317,7 @@ pub(crate) fn aviso<'a>(t: String, fechar: Option<Msg>) -> Element<'a, Msg> {
             .width(16)
             .height(16)
             .style(tema::icone_cor(c.perigo)),
-        text(t).size(13).width(Length::Fill),
+        text(t).size(13),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -267,8 +329,7 @@ pub(crate) fn aviso<'a>(t: String, fechar: Option<Msg>) -> Element<'a, Msg> {
         ));
     }
     container(r)
-        .padding([8, 10])
-        .width(Length::Fill)
-        .style(tema::aviso_erro)
+        .padding(iced::Padding::from([6, 8]).left(14))
+        .style(tema::flutuante)
         .into()
 }

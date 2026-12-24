@@ -6,6 +6,7 @@
 .discord-oauth.json
 .discord-bot.json
 .giphy.json
+.turn.json
 
 # Estado e dados do chat
 .contas
@@ -24,3 +25,4 @@ build/
 
 # Ferramentas locais
 .serena/
+diagnosticos/

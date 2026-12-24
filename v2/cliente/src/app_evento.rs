@@ -3,9 +3,12 @@
 use super::*;
 
 impl App {
-    pub(crate) fn evento_da_sala(&mut self, ev: Evento) -> Task<Msg> {
-        let Tela::Sala(s) = &mut self.tela else {
-            return Task::none();
+    /// `em_fundo`: the event is for the call running behind another screen.
+    fn evento_da_sala(&mut self, ev: Evento, em_fundo: bool) -> Task<Msg> {
+        let s = match (&mut self.tela, &mut self.chamada_ativa) {
+            (_, Some(c)) if em_fundo => c,
+            (Tela::Sala(s), _) if !em_fundo => s,
+            _ => return Task::none(),
         };
         match ev {
             Evento::Pronta(tx) => {
@@ -26,6 +29,12 @@ impl App {
                         let _ = tx.send(avisos::Comando::Ligar(id));
                     }
                     s.manda(sala::Comando::EntrarNaChamada);
+                }
+                if let Some((_, texto)) = self
+                    .enviar_ao_abrir
+                    .take_if(|(id, _)| *id == s.entrada.sala)
+                {
+                    s.manda_texto(texto);
                 }
             }
             Evento::Pessoas(p) => {
@@ -73,26 +82,33 @@ impl App {
                     som::toca_retorno(r, self.prefs_conversas.volume_efeitos);
                 }
             }
-            Evento::Historico(h) => {
-                s.mensagens = h;
+            Evento::Historico(h, mais) => {
+                // After a reconnection, what was already loaded above stays.
+                let emenda = h
+                    .first()
+                    .and_then(|p| s.mensagens.iter().position(|m| m.id == p.id));
+                match emenda {
+                    Some(i) => {
+                        s.mensagens.truncate(i);
+                        s.mensagens.extend(h);
+                    }
+                    None => {
+                        s.mensagens = h;
+                        s.historico.mais = mais;
+                    }
+                }
+                if !std::mem::replace(&mut s.historico_chegou, true) && !em_fundo {
+                    ui::efeitos::trocou("conversa");
+                }
                 // Divisor "novas" no ponto onde a pessoa parou.
                 let n = std::mem::take(&mut s.novas_ao_abrir);
-                if n > 0 && n <= s.mensagens.len() {
-                    s.primeira_nao_lida_id = Some(s.mensagens[s.mensagens.len() - n].id.clone());
+                if n > 0 {
+                    s.primeira_nao_lida_id =
+                        primeira_nao_lida(&s.mensagens, n, s.meu_uid.as_deref());
                 }
-                // Um resumo por rodada que aparece no histórico.
-                let mut dias: Vec<String> = s
-                    .mensagens
-                    .iter()
-                    .filter(|m| m.extra.app.as_deref() == Some("wordle"))
-                    .filter_map(|m| m.extra.wordle_dia.clone())
-                    .collect();
-                dias.sort();
-                dias.dedup();
-                let imagens = s.indexa_imagens();
-                return Task::batch(std::iter::once(imagens).chain(dias.into_iter().map(|d| {
-                    Task::done(Msg::Wordle(ui::wordle::WordleMsg::CarregaGrupo(Some(d))))
-                })));
+                if !em_fundo {
+                    return s.prepara_mensagens();
+                }
             }
             Evento::Chat(m) => {
                 let eh_minha =
@@ -117,24 +133,40 @@ impl App {
                             m.gif.is_some(),
                             m.enquete.is_some(),
                         );
-                        ui::chat::dispara_notificacao_desktop(&titulo, &corpo, "normal");
+                        notifica::mostra(notifica::Notificacao {
+                            titulo,
+                            corpo,
+                            foto: None,
+                            alvo: notifica::Alvo::Conversa(s.entrada.sala.clone()),
+                            discreta: false,
+                        });
                     }
                 }
                 let dia_wordle = (m.extra.app.as_deref() == Some("wordle"))
                     .then(|| m.extra.wordle_dia.clone())
                     .flatten();
+                let rolagem = if em_fundo {
+                    Task::none()
+                } else {
+                    s.acompanha(eh_minha)
+                };
                 s.mensagens.push(*m);
-                // A v1 guarda as últimas 300; acima disso a tela só pesa.
-                if s.mensagens.len() > 500 {
+                // Too many only weigh on the screen; scrolling up brings them back.
+                if s.mensagens.len() > 500 && (em_fundo || s.historico.no_fim()) {
                     s.mensagens.drain(..100);
+                    s.historico.mais = true;
+                }
+                if em_fundo {
+                    return Task::none(); // Loaded when the person comes back.
                 }
                 let imagens = s.indexa_imagens();
                 return match dia_wordle {
                     Some(d) => Task::batch([
+                        rolagem,
                         imagens,
                         Task::done(Msg::Wordle(ui::wordle::WordleMsg::CarregaGrupo(Some(d)))),
                     ]),
-                    None => imagens,
+                    None => Task::batch([rolagem, imagens]),
                 };
             }
             Evento::MensagemEditada {
@@ -150,6 +182,9 @@ impl App {
                     m.mencoes = mencoes;
                     m.mencoes_uids = mencoes_uids;
                 }
+                if !em_fundo {
+                    return s.indexa_imagens();
+                }
             }
             Evento::MensagemApagada(id) => {
                 s.mensagens.retain(|m| m.id != id);
@@ -158,12 +193,12 @@ impl App {
                     s.editando = None;
                     s.rascunho.clear();
                 }
-                if s.mensagem_fixada.as_ref().map(|f| &f.id) == Some(&id) {
-                    s.mensagem_fixada = None;
-                }
             }
-            Evento::MensagemFixada(fixada) => {
-                s.mensagem_fixada = fixada;
+            Evento::Fixadas(ids) => {
+                s.fixadas = ids;
+                if s.painel == Some(PainelFlutuante::Fixadas) {
+                    return s.pede_fixadas();
+                }
             }
             Evento::Digitando {
                 de,
@@ -189,6 +224,12 @@ impl App {
             }
             Evento::Voto { id, votos } => {
                 if let Some(m) = s.mensagens.iter_mut().find(|m| m.id == id) {
+                    if let Some(e) = &m.enquete {
+                        // The bars slide from where they were.
+                        let v = s.votando.entry(id.clone()).or_default();
+                        v.antes = ui::enquete::fracoes(e, &m.votos);
+                        ui::enquete::anima(&id);
+                    }
                     m.votos = votos;
                 }
             }
@@ -198,36 +239,7 @@ impl App {
             // Same for the camera: a late frame after it was turned off kept the
             // last image on screen.
             Evento::Quadro(q) if !q.de_tela && !com_camera(&s.pessoas, &q.dono) => {}
-            Evento::Quadro(q) => {
-                match s
-                    .videos
-                    .iter_mut()
-                    .find(|v| v.dono == q.dono && v.de_tela == q.de_tela)
-                {
-                    // Still uploading the last one, or the previous frame was not
-                    // drawn yet (window hidden): drop this one.
-                    Some(v)
-                        if v.subindo.is_some_and(|t| t.elapsed().as_secs_f32() < 1.0)
-                            || !ui::video::aceita_quadro_de_video(&v.desenhado) => {}
-                    Some(v) => {
-                        v.subindo = Some(std::time::Instant::now());
-                        return ui::video::sobe_quadro(q);
-                    }
-                    None => {
-                        let imagem = image::Handle::from_rgba(q.largura, q.altura, q.rgba);
-                        s.videos.push(Video {
-                            dono: q.dono,
-                            de_tela: q.de_tela,
-                            largura: q.largura,
-                            altura: q.altura,
-                            imagem: imagem.clone(),
-                            alocacao: None,
-                            subindo: None,
-                            desenhado: Default::default(),
-                        });
-                    }
-                }
-            }
+            Evento::Quadro(q) => ui::video::recebe_quadro(&mut s.videos, q),
             Evento::VideoFechou { dono, de_tela } => {
                 // Na próxima transmissão da pessoa é preciso clicar de novo (e
                 // ela é avisada de novo).
@@ -299,16 +311,6 @@ impl App {
                     .saida_guid
                     .filter(|g| !g.is_empty())
                     .or_else(|| saidas.first().map(|d| d.guid.clone()));
-                if let Some(pa) = &mut s.painel_audio {
-                    pa.entradas = entradas.clone();
-                    pa.saidas = saidas.clone();
-                    if pa.entrada_selecionada.is_none() {
-                        pa.entrada_selecionada = entrada_sel.clone();
-                    }
-                    if pa.saida_selecionada.is_none() {
-                        pa.saida_selecionada = saida_sel.clone();
-                    }
-                }
                 self.painel_audio.entradas = entradas;
                 self.painel_audio.saidas = saidas;
                 if self.painel_audio.entrada_selecionada.is_none() {
@@ -318,17 +320,7 @@ impl App {
                     self.painel_audio.saida_selecionada = saida_sel;
                 }
             }
-            Evento::NivelMic(nivel) => {
-                s.nivel_mic_atual = nivel;
-                if let Some(pa) = &mut s.painel_audio {
-                    pa.nivel_mic = nivel;
-                }
-                self.painel_audio.nivel_mic = nivel;
-            }
             Evento::Falando { id, falando } => {
-                if falando {
-                    s.ultimo_falante = Some(id.clone());
-                }
                 if let Some(p) = s.pessoas.iter_mut().find(|p| p.id == id) {
                     p.falando = falando;
                 }
@@ -346,6 +338,11 @@ impl App {
             }
             Evento::Aviso(a) => s.aviso = Some(a),
             Evento::Reconectado => s.aviso = None,
+            Evento::Enviada(nonce) => s.enviando.retain(|e| e.nonce != nonce),
+            Evento::Caiu(_) | Evento::Recusada(_) if em_fundo => {
+                self.chamada_ativa = None;
+                self.atualiza_bandeja();
+            }
             Evento::Recusada(motivo) => {
                 let tarefa = self.vai_pras_salas();
                 if let Tela::Salas(salas) = &mut self.tela {
@@ -382,7 +379,7 @@ impl App {
                     m.extra.app.as_deref() == Some("wordle")
                         && m.extra.wordle_dia.as_deref() == Some(dia.as_str())
                 });
-                if tem {
+                if tem && !em_fundo {
                     return Task::done(Msg::Wordle(ui::wordle::WordleMsg::CarregaGrupo(Some(dia))));
                 }
             }
@@ -398,15 +395,11 @@ impl App {
                     tempo_restante_ms: 2000,
                 });
             }
-            Evento::SomRecebido {
-                de_id,
-                de_nome,
-                id,
-                vol,
-            } => {
-                if !s.soundboard.esta_silenciado(&de_nome) && !s.soundboard.esta_silenciado(&de_id)
-                {
-                    som::toca_som(&id, vol);
+            Evento::SomRecebido { de_id, id, vol } => {
+                let uid = s.pessoas.iter().find(|p| p.id == de_id);
+                let uid = uid.and_then(|p| p.uid.as_deref());
+                if let Some(v) = self.prefs_conversas.volume_do_som(uid, vol) {
+                    som::toca_som(&id, v);
                 }
             }
             Evento::QuadroEstado(tracos) => {
@@ -448,247 +441,18 @@ impl App {
         Task::none()
     }
 
-    pub(crate) fn evento_da_chamada_ativa(&mut self, ev: Evento) -> Task<Msg> {
-        let Some(c) = &mut self.chamada_ativa else {
-            return Task::none();
-        };
-        match ev {
-            Evento::Pronta(tx) => {
-                let ptt_ativo = c.ptt.ativo;
-                c.comandos = Some(tx);
-                c.manda(Comando::PttConfigurado { ativo: ptt_ativo });
-                if let Some(atv) = &self.atividade_atual {
-                    c.manda(Comando::TrocarAtividade(Some(atv.clone())));
-                }
-            }
-            Evento::PttTransmitindo(t) => c.ptt_transmitindo = t,
-            Evento::Entrou { meu_id } => {
-                c.meu_id = meu_id;
-            }
-            Evento::Pessoas(p) => {
-                if let Some(eu) = p.iter().find(|x| x.eu)
-                    && eu.uid.is_some()
-                {
-                    c.meu_uid = eu.uid.clone();
-                }
-                if self.prefs_conversas.sons_de_retorno
-                    && let Some(r) =
-                        som::retorno_de_transmissao_alheia(&c.pessoas, &p).or_else(|| {
-                            c.na_chamada
-                                .then(|| som::retorno_de_chegada(&c.pessoas, &p))
-                                .flatten()
-                        })
-                {
-                    som::toca_retorno(r, self.prefs_conversas.volume_efeitos);
-                }
-                c.espectadores_da_tela
-                    .retain(|n| p.iter().any(|x| &x.nome == n));
-                c.pessoas = p;
-            }
-            Evento::AlguemAssiste { nome, ativo } => {
-                if ativo {
-                    c.espectadores_da_tela.insert(nome.clone());
-                } else {
-                    c.espectadores_da_tela.remove(&nome);
-                }
-                if ativo && c.apresentando {
-                    c.aviso_cutucada = Some(ui::reacao::AvisoCutucada {
-                        texto: format!("{nome} está assistindo sua transmissão."),
-                        tempo_restante_ms: 2500,
-                    });
-                }
-                if self.prefs_conversas.sons_de_retorno && c.apresentando {
-                    let r = if ativo {
-                        som::Retorno::AlguemAssiste
-                    } else {
-                        som::Retorno::AlguemParouDeAssistir
-                    };
-                    som::toca_retorno(r, self.prefs_conversas.volume_efeitos);
-                }
-            }
-            Evento::MeuEstado {
-                na_chamada,
-                mudo,
-                surdo,
-                apresentando,
-                com_camera,
-                mudo_forcado,
-            } => {
-                let antes = som::EstadoPropio {
-                    na_chamada: c.na_chamada,
-                    mudo: c.mudo,
-                    surdo: c.surdo,
-                    apresentando: c.apresentando,
-                };
-                let depois = som::EstadoPropio {
-                    na_chamada,
-                    mudo,
-                    surdo,
-                    apresentando,
-                };
-                if self.prefs_conversas.sons_de_retorno {
-                    for r in som::retornos_da_mudanca(antes, depois) {
-                        som::toca_retorno(r, self.prefs_conversas.volume_efeitos);
-                    }
-                }
-                c.na_chamada = na_chamada;
-                if na_chamada && c.chamada_desde.is_none() {
-                    c.chamada_desde = Some(std::time::Instant::now());
-                } else if !na_chamada {
-                    c.chamada_desde = None;
-                }
-                c.mudo = mudo;
-                c.surdo = surdo;
-                c.apresentando = apresentando;
-                if !apresentando {
-                    c.espectadores_da_tela.clear();
-                }
-                c.com_camera = com_camera;
-                c.mudo_forcado = mudo_forcado;
-                self.atualiza_bandeja();
-            }
-            Evento::Falando { id, falando } => {
-                if falando {
-                    c.ultimo_falante = Some(id.clone());
-                }
-                if let Some(p) = c.pessoas.iter_mut().find(|p| p.id == id) {
-                    p.falando = falando;
-                }
-            }
-            Evento::DispositivosAudio { entradas, saidas } => {
-                let cfg = dispositivos::carrega_config();
-                let entrada_sel = cfg
-                    .entrada_guid
-                    .filter(|g| !g.is_empty())
-                    .or_else(|| entradas.first().map(|d| d.guid.clone()));
-                let saida_sel = cfg
-                    .saida_guid
-                    .filter(|g| !g.is_empty())
-                    .or_else(|| saidas.first().map(|d| d.guid.clone()));
-                if let Some(pa) = &mut c.painel_audio {
-                    pa.entradas = entradas.clone();
-                    pa.saidas = saidas.clone();
-                    if pa.entrada_selecionada.is_none() {
-                        pa.entrada_selecionada = entrada_sel.clone();
-                    }
-                    if pa.saida_selecionada.is_none() {
-                        pa.saida_selecionada = saida_sel.clone();
-                    }
-                }
-                self.painel_audio.entradas = entradas;
-                self.painel_audio.saidas = saidas;
-                if self.painel_audio.entrada_selecionada.is_none() {
-                    self.painel_audio.entrada_selecionada = entrada_sel;
-                }
-                if self.painel_audio.saida_selecionada.is_none() {
-                    self.painel_audio.saida_selecionada = saida_sel;
-                }
-            }
-            Evento::NivelMic(nivel) => {
-                c.nivel_mic_atual = nivel;
-                if let Some(pa) = &mut c.painel_audio {
-                    pa.nivel_mic = nivel;
-                }
-                self.painel_audio.nivel_mic = nivel;
-            }
-            Evento::Quadro(q) if q.de_tela && !apresentando(&c.pessoas, &q.dono) => {}
-            Evento::Quadro(q) if !q.de_tela && !com_camera(&c.pessoas, &q.dono) => {}
-            Evento::Quadro(q) => {
-                match c
-                    .videos
-                    .iter_mut()
-                    .find(|v| v.dono == q.dono && v.de_tela == q.de_tela)
-                {
-                    // Still uploading the last one, or the previous frame was not
-                    // drawn yet (window hidden): drop this one.
-                    Some(v)
-                        if v.subindo.is_some_and(|t| t.elapsed().as_secs_f32() < 1.0)
-                            || !ui::video::aceita_quadro_de_video(&v.desenhado) => {}
-                    Some(v) => {
-                        v.subindo = Some(std::time::Instant::now());
-                        return ui::video::sobe_quadro(q);
-                    }
-                    None => {
-                        let imagem = image::Handle::from_rgba(q.largura, q.altura, q.rgba);
-                        c.videos.push(Video {
-                            dono: q.dono,
-                            de_tela: q.de_tela,
-                            largura: q.largura,
-                            altura: q.altura,
-                            imagem: imagem.clone(),
-                            alocacao: None,
-                            subindo: None,
-                            desenhado: Default::default(),
-                        });
-                    }
-                }
-            }
-            Evento::VideoFechou { dono, de_tela } => {
-                c.videos
-                    .retain(|v| !(v.dono == dono && v.de_tela == de_tela));
-            }
-            Evento::QualidadeConexao { id, qualidade } => {
-                if let Some(p) = c.pessoas.iter_mut().find(|p| p.id == id) {
-                    p.qualidade = Some(qualidade);
-                }
-            }
-            Evento::Caiu(_) | Evento::Recusada(_) => {
-                self.chamada_ativa = None;
-                self.atualiza_bandeja();
-            }
-            Evento::Chat(m) => {
-                let eh_minha =
-                    ui::chat::eh_minha_mensagem(&m, &c.entrada.nome, c.meu_uid.as_deref());
-                if !eh_minha && m.sussurro {
-                    let (titulo, corpo) = ui::chat::prepara_notificacao_chat(
-                        ui::chat::TipoNotificacaoChat::Sussurro,
-                        &c.entrada.sala,
-                        &m.autor,
-                        &m.texto,
-                        m.imagem.is_some(),
-                        m.gif.is_some(),
-                        m.enquete.is_some(),
-                    );
-                    ui::chat::dispara_notificacao_desktop(&titulo, &corpo, "normal");
-                }
-                c.mensagens.push(*m);
-                if c.mensagens.len() > 500 {
-                    c.mensagens.drain(..100);
-                }
-            }
-            Evento::SomRecebido {
-                de_id,
-                de_nome,
-                id,
-                vol,
-            } if !c.soundboard.esta_silenciado(&de_nome)
-                && !c.soundboard.esta_silenciado(&de_id) =>
-            {
-                som::toca_som(&id, vol);
-            }
-            _ => {}
-        }
-        if let Some(c) = &self.chamada_ativa
-            && !c.na_chamada
-        {
-            self.chamada_ativa = None;
-            self.atualiza_bandeja();
-        }
-        Task::none()
-    }
-
     pub(crate) fn evento_da_sala_id(&mut self, id: &str, ev: Evento) -> Task<Msg> {
         if let Tela::Sala(s) = &self.tela
             && s.entrada.sala == id
         {
             let mexe_no_texto = matches!(
                 ev,
-                Evento::Historico(_)
+                Evento::Historico(..)
                     | Evento::Chat(_)
                     | Evento::MensagemEditada { .. }
                     | Evento::MensagemApagada(_)
             );
-            let t = self.evento_da_sala(ev);
+            let t = self.evento_da_sala(ev, false);
             if mexe_no_texto && let Tela::Sala(s) = &mut self.tela {
                 s.sincroniza_selecionaveis();
             }
@@ -699,9 +463,39 @@ impl App {
             .as_ref()
             .is_some_and(|c| c.entrada.sala == id)
         {
-            return self.evento_da_chamada_ativa(ev);
+            let t = self.evento_da_sala(ev, true);
+            if self.chamada_ativa.as_ref().is_some_and(|c| !c.na_chamada) {
+                self.chamada_ativa = None;
+                self.atualiza_bandeja();
+            }
+            return t;
         }
         Task::none()
+    }
+
+    /// Leaves the conversation on screen running its call in the background.
+    pub(crate) fn chamada_para_o_fundo(&mut self) {
+        if let Tela::Sala(mut s) = std::mem::replace(&mut self.tela, Tela::Salas(Salas::default()))
+        {
+            // Out of sight counts as unfocused: what arrives is unread.
+            s.janela_focada = false;
+            self.chamada_ativa = Some(s);
+            self.atualiza_bandeja();
+        }
+    }
+
+    /// Brings the call in the background back to the screen.
+    pub(crate) fn chamada_para_a_frente(&mut self) -> Task<Msg> {
+        let Some(mut s) = self.chamada_ativa.take() else {
+            return Task::none();
+        };
+        s.janela_focada = self.janela_focada;
+        s.nao_lidas = 0;
+        s.sincroniza_selecionaveis();
+        let imagens = s.prepara_mensagens();
+        self.tela = Tela::Sala(s);
+        self.atualiza_bandeja();
+        imagens
     }
 }
 
@@ -712,4 +506,134 @@ fn apresentando(pessoas: &[crate::sala::Pessoa], id: &str) -> bool {
 
 fn com_camera(pessoas: &[crate::sala::Pessoa], id: &str) -> bool {
     pessoas.iter().any(|p| p.id == id && p.com_camera)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Settings changed while another conversation is open reach the call.
+    /// Reads the settings folder: run with an empty `XDG_CONFIG_HOME`.
+    #[tokio::test]
+    #[ignore]
+    async fn ajustes_chegam_na_chamada_do_fundo() {
+        use sala::Comando;
+        let (mut app, _) = App::novo();
+        app.token = Some("teste".into());
+        let _ = app.update(Msg::AbreSala("c1".into()));
+        let (tx, mut chamada) = tokio::sync::mpsc::unbounded_channel();
+        let Tela::Sala(s) = &mut app.tela else {
+            panic!("a conversa não abriu");
+        };
+        s.na_chamada = true;
+        s.comandos = Some(tx);
+        let _ = app.update(Msg::AbreSala("c2".into()));
+        let (tx, _outra) = tokio::sync::mpsc::unbounded_channel();
+        let Tela::Sala(s) = &mut app.tela else {
+            panic!("a outra conversa não abriu");
+        };
+        s.comandos = Some(tx);
+        assert!(app.em_chamada());
+
+        let _ = app.update(Msg::SelecionaEntradaAudio("nome:x".into()));
+        assert!(matches!(
+            chamada.try_recv(),
+            Ok(Comando::SelecionaDispositivoGravacao(_))
+        ));
+        let _ = app.update(Msg::SelecionaSaidaAudio("nome:x".into()));
+        assert!(matches!(
+            chamada.try_recv(),
+            Ok(Comando::SelecionaDispositivoReproducao(_))
+        ));
+        let _ = app.update(Msg::AlternaPttAtivo);
+        assert!(matches!(
+            chamada.try_recv(),
+            Ok(Comando::PttConfigurado { ativo: true })
+        ));
+        assert!(app.chamada_ativa.as_ref().is_some_and(|c| c.ptt.ativo));
+        // Muted by the owner of the group: the button must not look open.
+        let ca = app.chamada_ativa.as_mut().unwrap();
+        (ca.mudo, ca.mudo_forcado) = (true, true);
+        let _ = app.update(Msg::AlternaMudo);
+        assert!(app.chamada_ativa.as_ref().is_some_and(|c| c.mudo));
+        // Closing the conversation of the call does not hang up.
+        let _ = app.update(Msg::AbreSala("c1".into()));
+        let _ = app.update(Msg::FechaConversa("c1".into()));
+        assert!(app.em_chamada());
+    }
+
+    /// Reads the settings folder: run with an empty `XDG_CONFIG_HOME`.
+    #[tokio::test]
+    #[ignore]
+    async fn chamada_no_fundo_acompanha_a_conversa() {
+        let (mut app, _) = App::novo();
+        app.token = Some("teste".into());
+        let _ = app.update(Msg::AbreSala("c1".into()));
+        let Tela::Sala(s) = &mut app.tela else {
+            panic!("a conversa não abriu");
+        };
+        s.na_chamada = true;
+        s.aviso = Some("Reconectando…".into());
+        let limpo = || Evento::QuadroLimpo { quem: "Ana".into() };
+        let _ = app.update(Msg::SalaDe("c1".into(), limpo()));
+        let _ = app.update(Msg::AbreAmigos);
+        assert!(
+            app.chamada_ativa.is_some(),
+            "a chamada não foi para o fundo"
+        );
+
+        let id = app.chamada_ativa.as_ref().unwrap().mensagens[0].id.clone();
+        let _ = app.update(Msg::SalaDe("c1".into(), Evento::MensagemApagada(id)));
+        let _ = app.update(Msg::SalaDe("c1".into(), limpo()));
+        let _ = app.update(Msg::SalaDe("c1".into(), Evento::Reconectado));
+        let _ = app.update(Msg::AbreSala("c1".into()));
+        let Tela::Sala(s) = &app.tela else {
+            panic!("a chamada não voltou para a tela");
+        };
+        assert!(s.na_chamada && app.chamada_ativa.is_none());
+        assert_eq!((s.mensagens.len(), &s.aviso), (1, &None));
+    }
+}
+
+/// The message where the last `n` unread ones begin. Mine and the system ones
+/// were not counted (except a call I missed: same rule as the server). With
+/// more unread than loaded, the oldest one here.
+fn primeira_nao_lida(mensagens: &[sala::Mensagem], n: usize, eu: Option<&str>) -> Option<String> {
+    mensagens
+        .iter()
+        .rev()
+        .filter(|m| match &m.sistema {
+            Some(_) => eu.is_some_and(|u| m.extra.perdeu.iter().any(|p| p == u)),
+            None => m.uid.is_none() || m.uid.as_deref() != eu,
+        })
+        .take(n)
+        .last()
+        .map(|m| m.id.clone())
+}
+
+#[cfg(test)]
+mod tests_divider {
+    use super::*;
+
+    #[test]
+    fn divider_skips_what_was_not_counted() {
+        let m = |id: &str, uid: &str, sys: bool| sala::Mensagem {
+            id: id.into(),
+            uid: Some(uid.into()),
+            sistema: sys.then(|| "chamada".into()),
+            ..Default::default()
+        };
+        let v = [
+            m("old", "b", false),
+            m("first", "b", false),
+            m("call", "", true),
+            m("mine", "a", false),
+            m("last", "b", false),
+        ];
+        let de = |n| primeira_nao_lida(&v, n, Some("a")).unwrap();
+        assert_eq!(de(2), "first");
+        assert_eq!(de(1), "last");
+        assert_eq!(de(50), "old");
+        assert_eq!(primeira_nao_lida(&[], 3, Some("a")), None);
+    }
 }

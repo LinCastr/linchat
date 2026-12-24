@@ -2,6 +2,14 @@
 
 use super::*;
 
+pub(crate) struct JanelaDoVideo {
+    pub(crate) id: iced::window::Id,
+    /// Covers the whole monitor.
+    pub(crate) inteira: bool,
+    /// Last time the mouse moved over it.
+    pub(crate) movimento: std::time::Instant,
+}
+
 pub(crate) struct App {
     pub(crate) srv: Servidor,
     pub(crate) token: Option<String>,
@@ -11,6 +19,9 @@ pub(crate) struct App {
     pub(crate) chamada_ativa: Option<Box<SalaAberta>>,
     pub(crate) modal_meu_perfil: Option<ui::perfil::EdicaoPerfil>,
     pub(crate) modal_outro_perfil: Option<api::PerfilCompleto>,
+    /// Profiles seen in the small card, by user name: the next time it opens
+    /// complete, and refreshes in the background.
+    pub(crate) previas: std::collections::HashMap<String, api::PerfilCompleto>,
     pub(crate) ver_perfil: ui::perfil::EstadoVerPerfil,
     pub(crate) atividade_atual: Option<api::Atividade>,
     /// Quando a atividade foi enviada ao servidor pela última vez (batimento: ele a expira em 90 s).
@@ -19,7 +30,6 @@ pub(crate) struct App {
     pub(crate) jogos_reg: Vec<crate::jogos_registrados::JogoRegistrado>,
     pub(crate) jogos_reg_filtro: String,
     pub(crate) processos_abertos: Vec<String>,
-    pub(crate) painel_tema_aberto: bool,
     pub(crate) modal_config: Option<ui::configuracoes::AbaConfig>,
     /// A janela própria "Editar perfil" (usa o mesmo estado de edição das configurações).
     pub(crate) editar_perfil_janela: bool,
@@ -28,6 +38,8 @@ pub(crate) struct App {
     pub(crate) camera_selecionada: Option<usize>,
     pub(crate) espelhar_camera: bool,
     pub(crate) perfil_tela: captura_tela::PerfilTela,
+    /// Files being dragged over the window.
+    pub(crate) arquivo_por_cima: bool,
     pub(crate) ptt: PttConfig,
     pub(crate) capturando_ptt: bool,
     pub(crate) portal_global_ativo: bool,
@@ -63,6 +75,14 @@ pub(crate) struct App {
     pub(crate) aviso_atalho: Option<String>,
     /// Toque de chamada tocando agora (para quando largar, o som para).
     pub(crate) toque_sonoro: Option<som::ToqueSonoro>,
+    /// The ring being heard from the settings.
+    pub(crate) previa_do_toque: Option<som::ToqueSonoro>,
+    /// False while the app is only in the tray.
+    pub(crate) janela_aberta: bool,
+    pub(crate) janela_id: iced::window::Id,
+    /// The window of [`SalaAberta::video_solto`]; `App::update` opens and
+    /// closes it to match.
+    pub(crate) janela_do_video: Option<JanelaDoVideo>,
     pub(crate) janela_focada: bool,
     pub(crate) modal_grupo: Option<ui::grupo::EstadoModalGrupo>,
     pub(crate) modal_status_custom: Option<ui::status_custom::EstadoStatusCustom>,
@@ -77,6 +97,9 @@ pub(crate) struct App {
     pub(crate) volume_mic: Option<f32>,
     pub(crate) volume_saida: Option<f32>,
     pub(crate) modal_encaminhar: Option<ui::encaminhar::EstadoEncaminhar>,
+    pub(crate) trocador: Option<ui::trocador::EstadoTrocador>,
+    /// What was left unsent in each conversation, until the app closes.
+    pub(crate) rascunhos: HashMap<String, String>,
     pub(crate) modal_favoritos: Option<ui::favoritos::EstadoFavoritos>,
     /// Aviso curto no topo ("Mensagem encaminhada!"), some sozinho.
     pub(crate) toast: Option<(String, std::time::Instant)>,
@@ -93,13 +116,20 @@ pub(crate) struct App {
     pub(crate) prefs_conversas: prefs_conversas::PrefsConversas,
     /// Conversa a ligar assim que a sala abrir (botão Ligar dos amigos).
     pub(crate) ligar_ao_abrir: Option<String>,
+    /// Message field of the small profile card.
+    pub(crate) texto_da_previa: String,
+    /// Conversation and first message, sent once it is connected.
+    pub(crate) enviar_ao_abrir: Option<(String, String)>,
     /// Para onde ir depois que a pessoa confirmar sair da chamada.
     pub(crate) abrir_apos_sair: Option<Destino>,
     pub(crate) avisos_cmd: Option<tokio::sync::mpsc::UnboundedSender<avisos::Comando>>,
     pub(crate) modal_foto: Option<ModalFoto>,
     pub(crate) modal_visao_jogo: Option<ModalVisaoJogo>,
     pub(crate) jogos_reg_renomeando: Option<(String, String)>,
-    pub(crate) jogos_reg_seletor_aberto: bool,
+    /// Where the "add game" popup is open.
+    pub(crate) popup_jogo: Option<iced::Point>,
+    pub(crate) busca_config: String,
+    pub(crate) secao_config: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -116,7 +146,11 @@ pub(crate) struct BuscaGifPerfil {
 pub(crate) struct ModalFoto {
     pub url: String,
     pub titulo: String,
-    pub zoom: f32,
+    pub zoom: bool,
+    /// Part of the enlarged picture in view, from 0 to 1: it follows the mouse.
+    pub mira: iced::widget::scrollable::RelativeOffset,
+    /// The "…" menu is open.
+    pub menu: bool,
     /// Imagem ou GIF de uma mensagem do chat (id): vem do cache da conversa.
     pub mensagem: Option<String>,
 }
@@ -178,10 +212,29 @@ pub(crate) struct MenuContexto {
     pub(crate) alvo: AlvoMenu,
     pub(crate) x: f32,
     pub(crate) y: f32,
+    /// What was clicked, for the cards that open beside it.
+    pub(crate) ancora: iced::Rectangle,
+}
+
+/// A message on its way.
+pub(crate) struct Enviando {
+    pub(crate) nonce: String,
+    pub(crate) texto: String,
+    pub(crate) desde: std::time::Instant,
+}
+
+impl Enviando {
+    /// The confirmation usually takes a blink; only a slow one is shown.
+    pub(crate) fn demora(&self) -> bool {
+        self.desde.elapsed().as_millis() > 800
+    }
 }
 
 pub(crate) enum Tela {
-    Carregando,
+    Carregando {
+        /// The server did not answer; trying again.
+        sem_conexao: bool,
+    },
     Login(Login),
     Salas(Salas),
     Sala(Box<SalaAberta>),
@@ -196,19 +249,11 @@ pub(crate) struct Login {
     pub(crate) erro: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum AbaSalas {
-    #[default]
-    Salas,
-    Amigos,
-}
-
 #[derive(Default)]
 pub(crate) struct Salas {
     /// Por que a última tentativa de entrar não deu certo. Fica até a pessoa
     /// tentar de novo — a atualização da lista a cada 4s não pode apagar isso.
     pub(crate) recusa: Option<String>,
-    pub(crate) aba: AbaSalas,
     pub(crate) amigos: Option<api::RespostaAmigos>,
     pub(crate) carregando_amigos: bool,
     pub(crate) estado_amigos: ui::amigos::EstadoAmigos,
@@ -225,6 +270,13 @@ pub(crate) enum PainelFlutuante {
     Gif,
     Atividades,
     MaisPalco,
+    /// Opções da minha transmissão (seta do botão de tela).
+    Tela,
+    /// Pinned messages (the pin on the bar).
+    Fixadas,
+    /// Filters under the search field, and the order of what it found.
+    Busca,
+    Ordenar,
 }
 
 pub(crate) struct SalaAberta {
@@ -232,11 +284,19 @@ pub(crate) struct SalaAberta {
     /// O que o cabeçalho mostra: nome do grupo, ou da outra pessoa.
     pub(crate) titulo: String,
     pub(crate) painel_direito_aberto: bool,
-    pub(crate) fixadas_ativas: bool,
+    /// The same panel in a narrow window: over the chat, closed until asked for.
+    pub(crate) painel_direito_por_cima: bool,
     /// O único painel flutuante aberto (sobre o conteúdo, nunca empurrando o chat).
     pub(crate) painel: Option<PainelFlutuante>,
     /// Jogo de Wordle aberto nesta conversa e o resumo do grupo (quem jogou, cores).
     pub(crate) wordle: Option<ui::wordle::EstadoUiWordle>,
+    /// The chess game open here and the screens before a game.
+    pub(crate) xadrez: Option<ui::xadrez::EstadoXadrez>,
+    pub(crate) praca: Option<ui::xadrez::Praca>,
+    /// The window with the board and the pieces is open.
+    pub(crate) xadrez_ajustes: bool,
+    /// The others were told that I have the chess open.
+    pub(crate) no_xadrez: bool,
     /// Resumo do grupo por rodada (`dia`): cada mensagem do Wordle mostra a sua.
     pub(crate) wordle_grupo: std::collections::HashMap<String, api::GrupoWordle>,
     /// Quando a pessoa entrou na chamada (cronômetro da coluna).
@@ -245,10 +305,18 @@ pub(crate) struct SalaAberta {
     pub(crate) meu_id: String,
     pub(crate) pessoas: Vec<Pessoa>,
     pub(crate) mensagens: Vec<Mensagem>,
+    /// The messages have arrived: before that the chat is not "empty".
+    pub(crate) historico_chegou: bool,
+    /// Sent and not confirmed by the server yet, oldest first.
+    pub(crate) enviando: Vec<Enviando>,
+    pub(crate) historico: ui::historico::Historico,
     pub(crate) imagens: HashMap<String, image::Handle>,
     /// Texto das mensagens em forma selecionável (`ui::selecionavel`), por
     /// `id#trecho`. Mantido por `sincroniza_selecionaveis`.
     pub(crate) selecionaveis: HashMap<String, crate::ui::selecionavel::TextoSelecionavel>,
+    /// Text each message was formatted from and its blocks (the text of block
+    /// `n` is in `selecionaveis`, under `id#n`).
+    pub(crate) blocos: HashMap<String, (String, Vec<crate::ui::marcacao::Tipo>)>,
     /// Call stage height chosen by dragging the divider (None = natural size).
     pub(crate) altura_palco: Option<f32>,
     /// Last measured stage height (start point of a drag).
@@ -256,6 +324,8 @@ pub(crate) struct SalaAberta {
     /// Drag in progress: cursor y and stage height when it started.
     pub(crate) arrasto_palco: Option<(f32, f32)>,
     pub(crate) rascunho: String,
+    /// The same text in the field on screen (`sincroniza_campo`).
+    pub(crate) campo: iced::widget::text_editor::Content,
     pub(crate) na_chamada: bool,
     pub(crate) mudo: bool,
     pub(crate) surdo: bool,
@@ -269,14 +339,11 @@ pub(crate) struct SalaAberta {
     pub(crate) capturando_ptt: bool,
     pub(crate) ptt_transmitindo: bool,
     pub(crate) portal_global_ativo: bool,
-    pub(crate) painel_audio: Option<PainelAudio>,
     /// O popup da seta do microfone (estado no `App`) está aberto: acende o botão.
     pub(crate) popup_voz_aberto: bool,
-    pub(crate) nivel_mic_atual: f32,
     pub(crate) falando_no_mudo: bool,
     pub(crate) aviso_eco: bool,
     pub(crate) mudo_forcado: bool,
-    pub(crate) modo_video: ui::video::ModoVideo,
     pub(crate) video_fixado: Option<(String, bool)>,
     /// Esconde a prévia da minha própria transmissão (clique direito).
     pub(crate) previa_propria_oculta: bool,
@@ -284,6 +351,8 @@ pub(crate) struct SalaAberta {
     pub(crate) cursor_pos: iced::Point,
     pub(crate) painel_ancora: iced::Point,
     pub(crate) video_em_tela_cheia: Option<(String, bool)>,
+    /// The video in a window of its own: `(who, is a screen)`.
+    pub(crate) video_solto: Option<(String, bool)>,
     /// A tela cheia atual também pôs a janela em tela cheia do sistema.
     pub(crate) tela_cheia_exclusiva: bool,
     /// Transmissões que a pessoa clicou para assistir.
@@ -292,27 +361,24 @@ pub(crate) struct SalaAberta {
     pub(crate) espectadores_da_tela: std::collections::HashSet<String>,
     /// Último movimento do mouse (esconde os controles da tela cheia).
     pub(crate) ultimo_movimento: std::time::Instant,
-    pub(crate) ultimo_falante: Option<String>,
-    pub(crate) imagem_pendente: Option<ui::chat::ImagemPendente>,
+    pub(crate) imagens_pendentes: Vec<ui::anexos::ImagemPendente>,
     pub(crate) meu_uid: Option<String>,
     pub(crate) editando: Option<ui::chat::MensagemEmEdicao>,
     pub(crate) resposta_pendente: Option<sala::RespostaA>,
     pub(crate) seletor_reacao: Option<String>,
-    pub(crate) mensagem_fixada: Option<sala::MensagemFixada>,
+    /// Ids of the pinned messages, the last one first.
+    pub(crate) fixadas: Vec<String>,
     pub(crate) digitando_remotos: HashMap<String, (String, std::time::Instant)>,
     pub(crate) digitando_anunciado: bool,
+    /// Selected line of the popup over the field, and whether Esc closed it.
+    pub(crate) sugestao: usize,
+    pub(crate) sugestoes_fechadas: bool,
     pub(crate) ultimo_input_chat: Option<std::time::Instant>,
     pub(crate) gif_ativo: bool,
-    pub(crate) busca_gif: String,
     /// Texto do campo de busca da aba Emoji do seletor.
-    pub(crate) busca_emoji: String,
-    pub(crate) buscando_gif: bool,
-    pub(crate) erro_gif: Option<String>,
-    pub(crate) resultados_gif: Vec<crate::api::ItemGif>,
-    pub(crate) previas_gif: HashMap<String, image::Handle>,
+    pub(crate) seletor: ui::seletor::EstadoSeletor,
     pub(crate) sussurro_alvos: Vec<ui::chat::AlvoSussurro>,
     pub(crate) erro_sussurro: Option<String>,
-    pub(crate) busca_chat_aberta: bool,
     pub(crate) busca_chat: String,
     pub(crate) janela_focada: bool,
     pub(crate) nao_lidas: usize,
@@ -328,6 +394,8 @@ pub(crate) struct SalaAberta {
     pub(crate) quadro: ui::quadro::EstadoQuadro,
     pub(crate) roletas: ui::roleta::EstadoRoletas,
     pub(crate) criador_enquete: ui::enquete::EstadoCriadorEnquete,
+    /// What I am doing in each poll of the chat, by message.
+    pub(crate) votando: std::collections::HashMap<String, ui::enquete::Votando>,
     pub(crate) densidade: ui::layout::Densidade,
 }
 
@@ -341,13 +409,20 @@ pub(crate) struct PainelAudio {
     pub(crate) nivel_mic: f32,
     /// Microfone pelo RNNoise (ver `dispositivos::ConfigDispositivos`).
     pub(crate) supressao_ruido: bool,
+    /// Lowest level that is sent (0 to 100); empty: everything.
+    pub(crate) sensibilidade: Option<u8>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct AppTocando {
+    /// Name it plays under; `titulo` is the one people know.
     pub(crate) nome: String,
+    pub(crate) titulo: String,
+    pub(crate) icone: Option<std::path::PathBuf>,
     pub(crate) binario: String,
     pub(crate) midia: String,
+    /// Some Discord client, whatever name it plays under.
+    pub(crate) discord: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -364,16 +439,9 @@ pub(crate) struct Video {
     pub(crate) de_tela: bool,
     pub(crate) largura: u32,
     pub(crate) altura: u32,
-    pub(crate) imagem: image::Handle,
-    /// Keeps `imagem` on the GPU. iced uploads large images (> 2 MB, e.g. 1080p)
-    /// in the background and draws nothing until that ends; a new frame only
-    /// replaces the shown one once `image::allocate` says it is uploaded
-    /// (drawing the previous frame underneath failed at high fps: both could
-    /// still be uploading, and the stream blinked).
-    pub(crate) alocacao: Option<image::Allocation>,
-    /// A frame is being uploaded since then: newer ones are dropped until it is
-    /// ready (or for at most 1 s, in case the answer never comes).
-    pub(crate) subindo: Option<std::time::Instant>,
+    pub(crate) imagem: ui::superficie::Imagem,
+    /// The frame as a plain image, only when there is no GPU to draw with.
+    pub(crate) copia: Option<image::Handle>,
     /// See `ui::video::marca_desenho`.
     pub(crate) desenhado: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -381,6 +449,7 @@ pub(crate) struct Video {
 #[derive(Debug, Clone)]
 pub(crate) enum Msg {
     Sessao(Result<Option<Eu>, String>),
+    TentaSessao,
     // login
     Usuario(String),
     Senha(String),
@@ -395,7 +464,13 @@ pub(crate) enum Msg {
     SalaDe(String, Evento),
     Rascunho(String),
     /// Ctrl+V no campo do chat (o campo captura o evento: o app não o vê).
-    ColaRascunho(String),
+    /// Something done in the message field.
+    CampoAcao(iced::widget::text_editor::Action),
+    PedeColar,
+    TextoColado(String),
+    Colado(Option<String>),
+    /// Up arrow in the empty field, like in Discord.
+    EditaUltima,
     EnviaChat,
     IniciaEdicaoChat(String),
     CancelaEdicaoChat,
@@ -411,24 +486,38 @@ pub(crate) enum Msg {
         id: String,
         emoji: String,
     },
+    PedeFixar(String),
     FixaChat(String),
-    DesafixaChat,
+    DesafixaChat(String),
+    AlternaPainel(PainelFlutuante),
     TickDigitando,
     CompletaMencao(String),
+    /// An emoji in place of the `:name` being typed.
+    CompletaEmoji(&'static str),
+    SelecionaSugestao(usize),
     AplicaComandoChat(String),
     CopiaTexto(String),
     AbreLink(String),
     EscolheArquivoImagem,
-    ArquivoImagemEscolhido(Option<(String, Vec<u8>)>),
+    ImagensProntas(Vec<Result<ui::anexos::ImagemPendente, String>>),
     /// Qualquer arquivo escolhido para anexar (nome de exibição e caminho).
-    ArquivoEscolhido(Option<(String, std::path::PathBuf)>),
-    ArquivoEnviado(Result<api::ArquivoEnviado, String>),
+    ArquivosEscolhidos(Vec<std::path::PathBuf>),
+    /// Files are being dragged over the window, or left it.
+    ArquivoPorCima(bool),
+    ArquivosSoltos(Vec<std::path::PathBuf>),
+    /// A click on a system notification.
+    /// Somebody opened the app again, or clicked its icon in the tray.
+    MostraJanela,
+    AbreNotificacao(notifica::Alvo),
+    EnvioAcabou(u64, Result<(), String>),
+    CancelaEnvio(u64),
+    RepeteEnvio(u64),
     BaixaArquivo {
         id: String,
         nome: String,
     },
     ArquivoBaixado(Result<std::path::PathBuf, String>),
-    CancelaImagemPendente,
+    CancelaImagemPendente(usize),
     SaiDaChamada,
     AlternaMudo,
     AlternaSurdo,
@@ -445,16 +534,16 @@ pub(crate) enum Msg {
     CapturaAtalho(String),
     RestauraAtalho(String),
     EventoIced(iced::Event),
-    #[allow(dead_code)]
-    AbreConfigAudio,
-    #[allow(dead_code)]
-    FechaConfigAudio,
     AlternaPopupVoz,
     FechaPopupVoz,
     AlternaSubVoz(ui::popup_voz::SubVoz),
     SelecionaEntradaAudio(String),
     SelecionaSaidaAudio(String),
     AlternaTesteMic,
+    NivelMic(f32),
+    AlternaSensibilidadeAutomatica,
+    DefineSensibilidade(u8),
+    SalvaSensibilidade,
     DispositivosAvulsosLidos {
         entradas: Vec<dispositivos::DispositivoAudio>,
         saidas: Vec<dispositivos::DispositivoAudio>,
@@ -476,8 +565,10 @@ pub(crate) enum Msg {
     AlternaAutoBitrate(bool),
     MarcaApp(usize, bool),
     AlternaSomTela,
-    EsqueceTelaLembrada,
+    /// Share window: `true` asks for another screen or window.
+    EscolheOutraFonte(bool),
     AlternaTodoPc,
+    AlternaSemDiscord(bool),
     ConfirmaTela,
     CancelaTela,
     ParaTela,
@@ -489,18 +580,19 @@ pub(crate) enum Msg {
     PausaTransmissao(String, bool),
     AbreMenuTransmissao(String, bool),
     AlternaTelaCheiaVideo(Option<(String, bool)>),
+    /// Puts a video in a window of its own; `None` brings it back.
+    SoltaVideo(Option<(String, bool)>),
+    /// That window covers the monitor, or stops covering it.
+    VideoSoltoInteiro,
+    /// Something in that window, whose call may not be the open conversation.
+    DaJanelaDoVideo(Box<Msg>),
+    EventoDe(iced::window::Id, iced::Event),
+    ModoDaJanela(iced::window::Mode),
     /// Tela cheia de verdade (a janela inteira, sem coluna nem barras).
     TelaCheiaExclusiva(String, bool),
     FechaAviso,
     DispensaAvisoEco,
     AlternaPainelGif,
-    BuscaGifInput(String),
-    SubmeteBuscaGif,
-    GifsCarregados(Result<Vec<crate::api::ItemGif>, String>),
-    PreviaGifBaixada {
-        url: String,
-        bytes: Vec<u8>,
-    },
     GifBaixado {
         id: String,
         bytes: Vec<u8>,
@@ -521,7 +613,6 @@ pub(crate) enum Msg {
     },
     LimpaSussurro,
     BuscaChatInput(String),
-    FechaBuscaChat,
     LimpaNaoLidas,
     VotaEnquete {
         id: String,
@@ -531,7 +622,8 @@ pub(crate) enum Msg {
     FechaModalPerfil,
     AbrePerfilUsuario(String),
     PerfilCarregado(Result<Box<api::PerfilCompleto>, String>),
-    MuralCarregado(Result<Vec<api::Recado>, String>),
+    /// Whose board it is, and what came.
+    MuralCarregado(String, Result<Vec<api::Recado>, String>),
     RascunhoRecado(String),
     EnviaRecado,
     ApagaRecado(String),
@@ -540,6 +632,10 @@ pub(crate) enum Msg {
     ImagemBaixada {
         url: String,
         bytes: Result<Vec<u8>, String>,
+    },
+    PreviaDeLink {
+        url: String,
+        previa: Result<Option<ui::previa_link::Previa>, String>,
     },
     RascunhoNomePerfil(String),
     RascunhoBioPerfil(String),
@@ -561,7 +657,6 @@ pub(crate) enum Msg {
     GifPerfilFecha,
     BannerAtualizado(Result<String, String>),
     RemoveBanner,
-    TrocaAbaPerfil(ui::perfil::AbaPerfil),
     RascunhoSenhaAtual(String),
     RascunhoSenhaNova(String),
     RascunhoSenhaNovaConfirma(String),
@@ -579,7 +674,7 @@ pub(crate) enum Msg {
     AlternaSomDoToque,
     AlternaSonsDeRetorno,
     AlternaSupressaoRuido,
-    AlternaAutostart,
+    AlternaAutostart(bool),
     AlternaEnviarRelatorio,
     JogosRegFiltro(String),
     JogosRegAtualiza,
@@ -608,8 +703,9 @@ pub(crate) enum Msg {
         titulo: String,
     },
     FechaFoto,
-    ZoomFoto(f32),
-    ResetaZoomFoto,
+    ZoomFoto,
+    MiraFoto(iced::Point),
+    MenuFoto,
     AtendeToque(String),
     RecusaToque(String),
     AbreMenuPessoa {
@@ -622,16 +718,8 @@ pub(crate) enum Msg {
     HoverGif(Option<String>),
     /// Mouse button down on a chat image (key from `gifanim::chave_mensagem`).
     PressionaImagem(String),
-    /// A video frame finished uploading to the GPU (see `Video::alocacao`).
-    QuadroPronto {
-        dono: String,
-        de_tela: bool,
-        largura: u32,
-        altura: u32,
-        imagem: iced::widget::image::Handle,
-        alocacao: Option<iced::widget::image::Allocation>,
-        inicio: std::time::Instant,
-    },
+    /// A closing message, delivered after the window's exit animation.
+    Saiu(Box<Msg>),
     /// Stage size measured (sensor).
     PalcoMedido(f32),
     /// Mouse down on the stage/chat divider.
@@ -668,6 +756,8 @@ pub(crate) enum Msg {
     AlternaGifSoHover,
     /// Ação de seleção (clique, arrasto, Ctrl+A…) no texto de uma mensagem.
     SelecaoTexto(String, iced::widget::text_editor::Action),
+    /// Open the spoiler that starts at this point of the text with this key.
+    AbreSpoiler(String, usize),
     /// A short selectable text was clicked: clear the message text selections.
     LimpaSelecoes,
     AbreTentativasWordle {
@@ -699,6 +789,7 @@ pub(crate) enum Msg {
         uid: String,
     },
     SaiDoGrupo(String),
+    PedeSairDoGrupo(String),
     GrupoAlterado(Result<(), String>),
     AlternaSilenciarConversa(String),
     FechaConversa(String),
@@ -707,6 +798,12 @@ pub(crate) enum Msg {
         uid: String,
         nome: String,
         ligar: bool,
+    },
+    DigitaNaPrevia(String),
+    /// Opens the direct conversation and sends what was typed on the card.
+    EnviaDaPrevia {
+        uid: String,
+        nome: String,
     },
     DmPronta {
         id: String,
@@ -732,7 +829,9 @@ pub(crate) enum Msg {
     AplicaVolumeSistema(bool),
     VolumesSistemaLidos(Option<f32>, Option<f32>),
     AbreMenuMidia(bool),
-    TrocaPreviaPerfil(bool),
+    DescartaPerfil,
+    TrocaAbaVerPerfil(ui::perfil::AbaVer),
+    PreviaCarregada(Result<Box<api::PerfilCompleto>, String>),
     AbreStatusCustom,
     FechaStatusCustom,
     StatusCustomTexto(String),
@@ -750,6 +849,10 @@ pub(crate) enum Msg {
     EncaminhaEnvia,
     EncaminhaFim(Result<usize, String>),
     FechaEncaminhar,
+    /// Quick switcher: typed text, row under the mouse, close.
+    TrocadorBusca(String),
+    TrocadorAponta(usize),
+    FechaTrocador,
     Favorita(String),
     Desfavorita {
         conversa: String,
@@ -783,14 +886,16 @@ pub(crate) enum Msg {
     EditaGrupoSalva,
     EditaGrupoSalvo(Result<(), String>),
     EditaGrupoCancela,
-    AlternaPainelDireito,
-    AlternaFixadas,
+    /// `true`: the one over the chat, in a narrow window.
+    AlternaPainelDireito(bool),
     AlternaMenuMais,
     AlternaMenuAtividades,
     AlternaMenuMaisPalco,
+    AlternaMenuTela,
+    /// Quality picked while streaming: applied right away.
+    MudaTransmissao(captura_tela::PerfilTela),
     AlternaMenuEmoji,
-    TrocaAbaSeletor(ui::seletor::AbaSeletor),
-    BuscaEmojiInput(String),
+    Seletor(ui::seletor::SeletorMsg),
     InsereEmoji(String),
     /// Só para redesenhar o cronômetro da chamada.
     TickChamada,
@@ -800,6 +905,7 @@ pub(crate) enum Msg {
     CarregaAmigos,
     AmigosCarregados(Result<api::RespostaAmigos, String>),
     InputUsuarioAmigo(String),
+    BuscaAmigos(String),
     EnviaPedidoAmigo,
     EnviaPedidoAmigoPorNome(String),
     FechaErroGlobal,
@@ -809,9 +915,10 @@ pub(crate) enum Msg {
         aceita: bool,
     },
     PedidoAmigoRespondido(Result<(), String>),
-    PedeConfirmacaoRemocaoAmigo(String),
-    CancelaRemocaoAmigo,
-    ConfirmaRemocaoAmigo(String),
+    PedeDesfazerAmizade {
+        uid: String,
+        nome: String,
+    },
     RemoveAmigo(String),
     AmigoRemovido(Result<(), String>),
     VarreAtividade,
@@ -823,8 +930,7 @@ pub(crate) enum Msg {
     Cutucar(String),
     AlternaPainelSoundboard,
     AlternaMuteSoundboardGlobal,
-    /// Silenciar os sons de uma pessoa. Sem botão até o menu de contexto (C5).
-    #[allow(dead_code)]
+    /// Not hearing the sounds of one person (uid).
     AlternaMuteSoundboardPessoa(String),
     TocarSom(String),
     /// Slider do volume dos sons que EU solto (0–100).
@@ -833,6 +939,10 @@ pub(crate) enum Msg {
     AlternarQuadro,
     Quadro(ui::quadro::QuadroMsg),
     Wordle(ui::wordle::WordleMsg),
+    Xadrez(ui::xadrez::XadrezMsg),
+    /// A sound of the app that only I hear.
+    TocaRetorno(som::Retorno),
+    Historico(ui::historico::HistoricoMsg),
     AlternarRoletas,
     Roleta(ui::roleta::RoletaMsg),
     AlternarCriadorEnquete,
@@ -841,6 +951,10 @@ pub(crate) enum Msg {
     AbreConfiguracoes(Option<ui::configuracoes::AbaConfig>),
     FechaConfiguracoes,
     TrocaAbaConfig(ui::configuracoes::AbaConfig),
+    BuscaConfig(String),
+    RolaConfig(usize),
+    MedeConfig,
+    MediuConfig(ui::config_secoes::Medida),
     SelecionaCameraConfig(usize),
     AlternaEspelharCamera,
     SelecionaPerfilTelaConfig(captura_tela::PerfilTela),
@@ -872,6 +986,7 @@ pub(crate) enum Msg {
     /// Volume of voices and streams in calls, 0–200%.
     DefineVolumeChamada(u16),
     TestaToque,
+    EscolheToque(som::Melodia),
     Nenhum,
 }
 
